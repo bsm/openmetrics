@@ -1,23 +1,53 @@
 package openmetrics
 
+// snapshot collects the points of one metric family, so they can be written
+// after the family lock is released. Its slices are reused between scrapes.
 type snapshot struct {
 	desc Desc
 	mt   MetricType
 	pts  []MetricPoint
-	lvs  [][]string
-	off  []int
-	cos  uint64Slice
+	lvs  [][]string // label values of each metric ...
+	off  []int      // ... and the end of its points in pts
+	err  error      // first error from AppendPoints
+
+	sorted bool     // write metrics in a consistent (sorted) order
+	ids    []uint64 // scratch space for sorting
+
+	// Callbacks for sync.Map.Range, made once so a scrape does not allocate
+	// a closure per family.
+	appendFn, collectIDFn func(key, value any) bool
 }
 
 func (s *snapshot) Reset(desc Desc, mt MetricType) {
-	*s = snapshot{
-		desc: desc,
-		mt:   mt,
-		pts:  s.pts[:0],
-		lvs:  s.lvs[:0],
-		off:  s.off[:0],
-		cos:  s.cos[:0],
+	if s.appendFn == nil {
+		s.appendFn = s.appendMetrics
+		s.collectIDFn = s.collectID
 	}
+	*s = snapshot{
+		desc:        desc,
+		mt:          mt,
+		pts:         s.pts[:0],
+		lvs:         s.lvs[:0],
+		off:         s.off[:0],
+		sorted:      s.sorted,
+		ids:         s.ids[:0],
+		appendFn:    s.appendFn,
+		collectIDFn: s.collectIDFn,
+	}
+}
+
+func (s *snapshot) appendMetrics(_, value any) bool {
+	for _, m := range value.([]*metricWithLabels) {
+		if s.err = s.Append(m); s.err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *snapshot) collectID(key, _ any) bool {
+	s.ids = append(s.ids, key.(uint64))
+	return true
 }
 
 func (s *snapshot) Append(m *metricWithLabels) (err error) {
@@ -33,30 +63,17 @@ func (s *snapshot) Append(m *metricWithLabels) (err error) {
 	return
 }
 
-func (s *snapshot) WriteTo(bw *bufferedWriter) (total int64, err error) {
+func (s *snapshot) writeTo(bw *bufferedWriter) {
 	if len(s.pts) == 0 {
 		return
 	}
 
-	var n int
-	n, err = s.desc.writeTo(bw, s.mt)
-	total += int64(n)
-	if err != nil {
-		return
-	}
+	s.desc.writeTo(bw, s.mt)
 
 	off := 0
-	for i, max := range s.off {
-		lvs := s.lvs[i]
-		for ; off < max; off++ {
-			pt := s.pts[off]
-			n, err = bw.WritePoint(s.desc.Name, s.desc.Unit, s.desc.Labels, lvs, &pt)
-			total += int64(n)
-			if err != nil {
-				return
-			}
+	for i, end := range s.off {
+		for ; off < end; off++ {
+			bw.writePoint(s.desc.Name, s.desc.Unit, s.desc.Labels, s.lvs[i], &s.pts[off])
 		}
 	}
-
-	return
 }

@@ -25,7 +25,7 @@ func BenchmarkInfo(b *testing.B) {
 	pts := []MetricPoint{}
 	b.Run("AppendPoints", func(b *testing.B) {
 		var err error
-		for i := 0; i < b.N; i++ {
+		for b.Loop() {
 			if pts, err = met.AppendPoints(pts[:0], &mockDesc); err != nil {
 				b.Fatalf("expected no error, got %v", err)
 			}
@@ -42,7 +42,7 @@ func BenchmarkInfoFamily(b *testing.B) {
 	lvs := []string{"hi", "lo"}
 
 	b.Run("With", func(b *testing.B) {
-		for i := 0; i < b.N; i++ {
+		for b.Loop() {
 			cnt.With(lvs...)
 		}
 	})

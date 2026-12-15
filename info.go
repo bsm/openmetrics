@@ -8,19 +8,6 @@ type InfoFamily interface {
 	With(labelValues ...string) Info
 }
 
-type infoFamily struct {
-	metricFamily
-}
-
-func (f *infoFamily) With(labelValues ...string) Info {
-	met, err := f.with(labelValues...)
-	if err != nil {
-		f.onError(err)
-		return nullInfo{}
-	}
-	return met.(Info)
-}
-
 // ----------------------------------------------------------------------------
 
 // InfoOptions configure Info instances.

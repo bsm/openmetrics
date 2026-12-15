@@ -45,13 +45,13 @@ func TestHashByte(t *testing.T) {
 
 func BenchmarkHashString(b *testing.B) {
 	p := "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		HashString(p, 0)
 	}
 }
 
 func BenchmarkHashByte(b *testing.B) {
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		HashByte('x', 0)
 	}
 }

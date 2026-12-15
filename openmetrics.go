@@ -1,8 +1,9 @@
 package openmetrics
 
 import (
-	"sort"
+	"slices"
 	"sync"
+	"sync/atomic"
 )
 
 // ContentType is the official content type of an openmetrics document.
@@ -120,52 +121,77 @@ type MetricFamily interface {
 	NumMetrics() int
 }
 
+// family implements the typed *Family interfaces, e.g. family[Counter] is a
+// CounterFamily. null is returned (after reporting the error) when With
+// fails.
+type family[M Metric] struct {
+	metricFamily
+	null M
+}
+
+func (f *family[M]) With(labelValues ...string) M {
+	met, err := f.with(labelValues...)
+	if err != nil {
+		f.onError(err)
+		return f.null
+	}
+	return met.(M)
+}
+
 type metricWithLabels struct {
 	met Metric
-	lvs []string
+	lvs []string // padded to len(desc.Labels)
+}
+
+// sameLabels reports whether m has the given label values; missing values
+// count as empty, as in calculateLabelID.
+func (m *metricWithLabels) sameLabels(lvs []string) bool {
+	if len(lvs) > len(m.lvs) {
+		return false
+	}
+	for i, v := range m.lvs {
+		if i < len(lvs) && lvs[i] != v || i >= len(lvs) && v != "" {
+			return false
+		}
+	}
+	return true
 }
 
 type metricFamily struct {
 	desc    Desc
+	id      uint64 // desc.calcID(), computed once
 	mt      MetricType
-	metrics map[uint64]metricWithLabels
 	factory func() (Metric, error)
 	onError ErrorHandler
 
-	mu sync.RWMutex
+	// metrics maps a label hash to the metrics with that hash. With reads it
+	// without a lock (sync.Map loads take ~1ns, an RLock ~75ns when many
+	// goroutines use it). Values are []*metricWithLabels, usually of length 1
+	// (more only on a hash collision); they are never changed, only replaced.
+	metrics sync.Map
+	num     atomic.Int64
+	mu      sync.Mutex // serialises inserts
 }
 
-func (f *metricFamily) ID() uint64       { return f.desc.calcID() }
+func (f *metricFamily) ID() uint64       { return f.id }
 func (f *metricFamily) Desc() *Desc      { return &f.desc }
 func (f *metricFamily) Type() MetricType { return f.mt }
-
-func (f *metricFamily) NumMetrics() int {
-	f.mu.RLock()
-	v := len(f.metrics)
-	f.mu.RUnlock()
-	return v
-}
+func (f *metricFamily) NumMetrics() int  { return int(f.num.Load()) }
 
 func (f *metricFamily) with(lvs ...string) (Metric, error) {
 	labelID := calculateLabelID(len(f.desc.Labels), lvs)
-
-	f.mu.RLock()
-	mwl, ok := f.metrics[labelID]
-	f.mu.RUnlock()
-	if ok {
-		return mwl.met, nil
+	if met := f.lookup(labelID, lvs); met != nil {
+		return met, nil
 	}
 
-	// with write lock
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	if mwl, ok = f.metrics[labelID]; ok {
-		return mwl.met, nil
+	if met := f.lookup(labelID, lvs); met != nil {
+		return met, nil
 	}
 
-	err := f.desc.validateLabelValues(lvs)
-	if err != nil {
+	if err := f.desc.validateLabelValues(lvs); err != nil {
 		return nil, err
 	}
 
@@ -174,37 +200,44 @@ func (f *metricFamily) with(lvs ...string) (Metric, error) {
 		return nil, err
 	}
 
-	if f.metrics == nil {
-		f.metrics = make(map[uint64]metricWithLabels, 1)
+	var same []*metricWithLabels
+	if v, ok := f.metrics.Load(labelID); ok {
+		same = v.([]*metricWithLabels)
 	}
-	f.metrics[labelID] = metricWithLabels{met: met, lvs: f.desc.copyLabelValues(lvs)}
+	// Clip, so append copies: readers may hold the old slice.
+	same = append(slices.Clip(same), &metricWithLabels{met: met, lvs: f.desc.copyLabelValues(lvs)})
+	f.metrics.Store(labelID, same)
+	f.num.Add(1)
 	return met, nil
 }
 
-func (f *metricFamily) snapshot(s *snapshot) error {
-	f.mu.RLock()
-	defer f.mu.RUnlock()
-
-	s.Reset(f.desc, f.mt)
-
-	if s.cos != nil {
-		for id := range f.metrics {
-			s.cos = append(s.cos, id)
-		}
-		sort.Sort(s.cos)
-
-		for _, id := range s.cos {
-			m := f.metrics[id]
-			if err := s.Append(&m); err != nil {
-				return err
-			}
-		}
-	} else {
-		for _, m := range f.metrics {
-			if err := s.Append(&m); err != nil {
-				return err
-			}
+func (f *metricFamily) lookup(labelID uint64, lvs []string) Metric {
+	v, ok := f.metrics.Load(labelID)
+	if !ok {
+		return nil
+	}
+	for _, m := range v.([]*metricWithLabels) {
+		if m.sameLabels(lvs) {
+			return m.met
 		}
 	}
 	return nil
+}
+
+func (f *metricFamily) snapshot(s *snapshot) error {
+	s.Reset(f.desc, f.mt)
+
+	if !s.sorted {
+		f.metrics.Range(s.appendFn)
+		return s.err
+	}
+
+	f.metrics.Range(s.collectIDFn)
+	slices.Sort(s.ids)
+	for _, id := range s.ids {
+		if v, ok := f.metrics.Load(id); ok {
+			s.appendFn(id, v)
+		}
+	}
+	return s.err
 }

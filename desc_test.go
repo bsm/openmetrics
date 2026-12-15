@@ -71,6 +71,8 @@ func TestDesc_Validate(t *testing.T) {
 		examples := []Desc{
 			{Name: "foo", Labels: []string{"_reserved"}},
 			{Name: "foo", Labels: []string{"one", "two", "one"}},
+			{Name: "foo", Labels: []string{"one", "one"}},
+			{Name: "foo", Labels: []string{"one", "two", "two"}},
 		}
 
 		for i, ls := range examples {

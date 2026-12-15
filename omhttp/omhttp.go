@@ -8,6 +8,8 @@ import (
 	"time"
 )
 
+// InstrumentFunc is called after each request with the response status, the
+// number of body bytes written and the time taken.
 type InstrumentFunc func(req *http.Request, status, bytes int, elapsed time.Duration)
 
 // Instrument returns request instrumentation a middleware.
@@ -35,49 +37,66 @@ type ResponseWriter interface {
 	BytesWritten() int
 }
 
-// NewResponseWriter creates a proxy around a http.ResponseWriter.
+// NewResponseWriter creates a proxy around a http.ResponseWriter. It exposes
+// http.Flusher and http.Hijacker when w, or a writer w wraps (see
+// http.ResponseController), supports them; io.ReaderFrom only when w itself
+// does, so a ReadFrom never skips a middleware's Write. protoMajor is no
+// longer needed and is ignored.
 func NewResponseWriter(w http.ResponseWriter, protoMajor int) ResponseWriter {
-	_, isFlusher := w.(http.Flusher)
+	canFlush := supports[http.Flusher](w) || supports[interface{ FlushError() error }](w)
+	canHijack := supports[http.Hijacker](w)
+	_, canReadFrom := w.(io.ReaderFrom)
 
 	rw := responseWriter{ResponseWriter: w}
-	if protoMajor == 2 {
-		_, isPusher := w.(http.Pusher)
-		if isFlusher && isPusher {
-			return &flushResponseWriter{rw}
-		}
-	} else {
-		_, isHijacker := w.(http.Hijacker)
-		_, isReaderFrom := w.(io.ReaderFrom)
-		if isFlusher && isHijacker && isReaderFrom {
-			return &flushHijackReadFromResponseWriter{rw}
-		}
-		if isFlusher && isHijacker {
-			return &flushHijackResponseWriter{rw}
-		}
-		if isHijacker {
-			return &hijackResponseWriter{rw}
-		}
-	}
-
-	if isFlusher {
+	switch {
+	case canFlush && canHijack && canReadFrom:
+		return &flushHijackReadFromResponseWriter{rw}
+	case canFlush && canHijack:
+		return &flushHijackResponseWriter{rw}
+	case canHijack:
+		return &hijackResponseWriter{rw}
+	case canFlush:
 		return &flushResponseWriter{rw}
 	}
 	return &rw
 }
 
+// maxUnwrap caps how deep supports follows Unwrap, in case a chain loops.
+const maxUnwrap = 32
+
+// supports reports whether w, or a writer it wraps, implements T.
+func supports[T any](w http.ResponseWriter) bool {
+	for range maxUnwrap {
+		if _, ok := w.(T); ok {
+			return true
+		}
+		u, ok := w.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			return false
+		}
+		w = u.Unwrap()
+	}
+	return false
+}
+
 type responseWriter struct {
 	http.ResponseWriter
-	wroteHeader bool
-	code        int
-	bytes       int
+	code  int // 0 until the final status is sent
+	bytes int
 }
 
 func (rw *responseWriter) WriteHeader(code int) {
-	if !rw.wroteHeader {
-		rw.code = code
-		rw.wroteHeader = true
-		rw.ResponseWriter.WriteHeader(code)
+	if rw.code != 0 {
+		return
 	}
+	// Informational codes (such as 103 Early Hints) come before the final
+	// status, so pass them on without recording them.
+	if code >= 100 && code < 200 && code != http.StatusSwitchingProtocols {
+		rw.ResponseWriter.WriteHeader(code)
+		return
+	}
+	rw.code = code
+	rw.ResponseWriter.WriteHeader(code)
 }
 
 func (rw *responseWriter) Write(buf []byte) (int, error) {
@@ -89,7 +108,7 @@ func (rw *responseWriter) Write(buf []byte) (int, error) {
 }
 
 func (rw *responseWriter) maybeWriteHeader() {
-	if !rw.wroteHeader {
+	if rw.code == 0 {
 		rw.WriteHeader(http.StatusOK)
 	}
 }
@@ -97,43 +116,45 @@ func (rw *responseWriter) maybeWriteHeader() {
 func (rw *responseWriter) Status() int       { return rw.code }
 func (rw *responseWriter) BytesWritten() int { return rw.bytes }
 
+// Unwrap returns the original http.ResponseWriter, so http.ResponseController
+// can reach features this wrapper does not expose.
+func (rw *responseWriter) Unwrap() http.ResponseWriter { return rw.ResponseWriter }
+
+// flush sends a 200 status first if none was sent yet, as net/http does, so
+// Status reports what the client got. The controller finds the flusher
+// through any wrappers.
+func (rw *responseWriter) flush() error {
+	rw.maybeWriteHeader()
+	return http.NewResponseController(rw.ResponseWriter).Flush()
+}
+
+func (rw *responseWriter) hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return http.NewResponseController(rw.ResponseWriter).Hijack()
+}
+
 type flushResponseWriter struct{ responseWriter }
 
-func (w *flushResponseWriter) Flush() {
-	w.wroteHeader = true
-	w.ResponseWriter.(http.Flusher).Flush()
-}
+func (w *flushResponseWriter) Flush()            { _ = w.flush() }
+func (w *flushResponseWriter) FlushError() error { return w.flush() }
 
 type hijackResponseWriter struct{ responseWriter }
 
-func (w *hijackResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	return w.ResponseWriter.(http.Hijacker).Hijack()
-}
+func (w *hijackResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) { return w.hijack() }
 
 type flushHijackResponseWriter struct{ responseWriter }
 
-func (w *flushHijackResponseWriter) Flush() {
-	w.wroteHeader = true
-	w.ResponseWriter.(http.Flusher).Flush()
-}
+func (w *flushHijackResponseWriter) Flush()            { _ = w.flush() }
+func (w *flushHijackResponseWriter) FlushError() error { return w.flush() }
 
-func (w *flushHijackResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	return w.ResponseWriter.(http.Hijacker).Hijack()
-}
+func (w *flushHijackResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) { return w.hijack() }
 
 type flushHijackReadFromResponseWriter struct{ responseWriter }
 
-func (w *flushHijackReadFromResponseWriter) Flush() {
-	w.wroteHeader = true
-	w.ResponseWriter.(http.Flusher).Flush()
-}
+func (w *flushHijackReadFromResponseWriter) Flush()            { _ = w.flush() }
+func (w *flushHijackReadFromResponseWriter) FlushError() error { return w.flush() }
 
 func (w *flushHijackReadFromResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	return w.ResponseWriter.(http.Hijacker).Hijack()
-}
-
-func (w *flushHijackReadFromResponseWriter) Push(target string, opts *http.PushOptions) error {
-	return w.ResponseWriter.(http.Pusher).Push(target, opts)
+	return w.hijack()
 }
 
 func (w *flushHijackReadFromResponseWriter) ReadFrom(r io.Reader) (int64, error) {

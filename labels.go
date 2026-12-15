@@ -35,11 +35,9 @@ func (ls LabelSet) Validate() error {
 		if !isValidLabelValue(l.Value) {
 			return fmt.Errorf("label value %q of %q is invalid", l.Value, l.Name)
 		}
-		if i < len(ls)-2 {
-			for _, m := range ls[i+1:] {
-				if l.Name == m.Name {
-					return fmt.Errorf("labels contain duplicate %q", l.Name)
-				}
+		for _, m := range ls[i+1:] {
+			if l.Name == m.Name {
+				return fmt.Errorf("labels contain duplicate %q", l.Name)
 			}
 		}
 	}

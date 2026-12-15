@@ -2,6 +2,7 @@ package omhttp
 
 import (
 	"compress/gzip"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -83,13 +84,13 @@ func LimitConcurrency(n int) HandlerOption {
 // ----------------------------------------------------------------------------
 
 func limitConcurrency(h http.Handler, n int) http.Handler {
-	concurrentRequests := new(int32)
+	var concurrentRequests atomic.Int32
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		numRequests := int(atomic.AddInt32(concurrentRequests, 1))
-		defer atomic.AddInt32(concurrentRequests, -1)
+		numRequests := int(concurrentRequests.Add(1))
+		defer concurrentRequests.Add(-1)
 
-		if n > 0 && numRequests > n {
+		if numRequests > n {
 			http.Error(w, "Number of concurrent requests was exceeded", http.StatusServiceUnavailable)
 			return
 		}
@@ -108,43 +109,43 @@ func withCompression(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Add(headerVary, headerAcceptEncoding)
 
-		if accept := r.Header.Get(headerAcceptEncoding); strings.Contains(accept, "gzip") {
-			w.Header().Set(headerContentEncoding, "gzip")
-
-			z := newGzipResponseWriter(w)
-			defer func() { _ = z.Close() }()
-
-			h.ServeHTTP(z, r)
-		} else {
+		if accept := r.Header.Get(headerAcceptEncoding); !strings.Contains(accept, "gzip") {
 			h.ServeHTTP(w, r)
+			return
 		}
+
+		w.Header().Set(headerContentEncoding, "gzip")
+
+		z := getGzipWriter(w)
+		defer putGzipWriter(z)
+
+		h.ServeHTTP(gzipResponseWriter{ResponseWriter: w, z: z}, r)
 	})
 }
 
-var gzipResponseWriterPool sync.Pool
+// gzipWriterPool holds only gzip.Writers, never a request's ResponseWriter.
+var gzipWriterPool sync.Pool
+
+func getGzipWriter(w io.Writer) *gzip.Writer {
+	if z, ok := gzipWriterPool.Get().(*gzip.Writer); ok {
+		z.Reset(w)
+		return z
+	}
+	z, _ := gzip.NewWriterLevel(w, gzip.BestSpeed)
+	return z
+}
+
+func putGzipWriter(z *gzip.Writer) {
+	_ = z.Close()
+	z.Reset(io.Discard) // do not keep the finished response alive in the pool
+	gzipWriterPool.Put(z)
+}
 
 type gzipResponseWriter struct {
 	http.ResponseWriter
 	z *gzip.Writer
 }
 
-func newGzipResponseWriter(rw http.ResponseWriter) *gzipResponseWriter {
-	if v := gzipResponseWriterPool.Get(); v != nil {
-		w := v.(*gzipResponseWriter)
-		w.z.Reset(rw)
-		return w
-	}
-
-	z, _ := gzip.NewWriterLevel(rw, gzip.BestSpeed)
-	return &gzipResponseWriter{ResponseWriter: rw, z: z}
-}
-
-func (w *gzipResponseWriter) Write(b []byte) (int, error) {
+func (w gzipResponseWriter) Write(b []byte) (int, error) {
 	return w.z.Write(b)
-}
-
-func (w *gzipResponseWriter) Close() error {
-	err := w.z.Close()
-	gzipResponseWriterPool.Put(w)
-	return err
 }

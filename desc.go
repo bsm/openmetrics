@@ -2,6 +2,7 @@ package openmetrics
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/bsm/openmetrics/internal/metro"
@@ -42,7 +43,7 @@ func (d *Desc) Validate() error {
 	}
 
 	// ensure name contains no unit suffix
-	if d.Unit != "" && strings.HasSuffix(d.Name, d.Unit) && strings.HasSuffix(d.Name[:len(d.Name)-len(d.Unit)], "_") {
+	if base, ok := strings.CutSuffix(d.Name, d.Unit); d.Unit != "" && ok && strings.HasSuffix(base, "_") {
 		return fmt.Errorf("metric name %q must not include the unit", d.Name)
 	}
 
@@ -63,12 +64,8 @@ func (d *Desc) Validate() error {
 		if !isValidLabelName(name) {
 			return fmt.Errorf("label name %q is invalid", name)
 		}
-		if i < len(d.Labels)-2 {
-			for _, name2 := range d.Labels[i+1:] {
-				if name == name2 {
-					return fmt.Errorf("label names contain duplicate %q", name)
-				}
-			}
+		if slices.Contains(d.Labels[i+1:], name) {
+			return fmt.Errorf("label names contain duplicate %q", name)
 		}
 	}
 
@@ -89,20 +86,17 @@ func (d *Desc) copyLabelValues(values []string) []string {
 	return newValues
 }
 
-func (d *Desc) validateLabelValues(values []string) (err error) {
+func (d *Desc) validateLabelValues(values []string) error {
 	if need, got := len(d.Labels), len(values); got > need {
 		return fmt.Errorf("metric %q requires %d label value(s)", d.Name, need)
 	}
 
-	for i, lv := range values {
+	for _, lv := range values {
 		if !isValidLabelValue(lv) {
-			values[i] = lv
-			if err == nil {
-				err = fmt.Errorf("invalid label value %q", lv)
-			}
+			return fmt.Errorf("invalid label value %q", lv)
 		}
 	}
-	return
+	return nil
 }
 
 func (d *Desc) calcID() (id uint64) {
@@ -112,33 +106,12 @@ func (d *Desc) calcID() (id uint64) {
 	return
 }
 
-func (d *Desc) writeTo(bw *bufferedWriter, mtype MetricType) (total int, err error) {
-	var n int
-
-	// TYPE
-	n, err = bw.WriteIntro("# TYPE ", d.Name, d.Unit, mtype.String(), false)
-	total += n
-	if err != nil {
-		return
-	}
-
-	// UNIT
+func (d *Desc) writeTo(bw *bufferedWriter, mtype MetricType) {
+	bw.writeIntro("# TYPE ", d.Name, d.Unit, mtype.String(), false)
 	if d.Unit != "" {
-		n, err = bw.WriteIntro("# UNIT ", d.Name, d.Unit, d.Unit, false)
-		total += n
-		if err != nil {
-			return
-		}
+		bw.writeIntro("# UNIT ", d.Name, d.Unit, d.Unit, false)
 	}
-
-	// HELP
 	if d.Help != "" {
-		n, err = bw.WriteIntro("# HELP ", d.Name, d.Unit, d.Help, true)
-		total += n
-		if err != nil {
-			return
-		}
+		bw.writeIntro("# HELP ", d.Name, d.Unit, d.Help, true)
 	}
-
-	return
 }

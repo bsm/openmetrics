@@ -1,8 +1,7 @@
 package openmetrics
 
 import (
-	"fmt"
-	"math"
+	"errors"
 	"sync"
 	"time"
 )
@@ -13,19 +12,6 @@ type CounterFamily interface {
 
 	// With returns a Counter for the given label values.
 	With(labelValues ...string) Counter
-}
-
-type counterFamily struct {
-	metricFamily
-}
-
-func (f *counterFamily) With(labelValues ...string) Counter {
-	met, err := f.with(labelValues...)
-	if err != nil {
-		f.onError(err)
-		return nullCounter{}
-	}
-	return met.(Counter)
 }
 
 // ----------------------------------------------------------------------------
@@ -57,15 +43,15 @@ type Counter interface {
 	Created() time.Time
 	// Total returns the current total.
 	Total() float64
-	// Exemplar returns the most recent Exemplar.
+	// Exemplar returns the most recent Exemplar. It is shared: do not modify it.
 	Exemplar() *Exemplar
 }
 
 type counter struct {
+	errorReporter
 	total    float64
 	created  time.Time
 	exemplar *Exemplar
-	onError  ErrorHandler
 
 	mu sync.RWMutex
 }
@@ -95,7 +81,7 @@ func (m *counter) AppendPoints(dst []MetricPoint, _ *Desc) ([]MetricPoint, error
 }
 
 func (m *counter) Add(val float64) {
-	if err := counterValidateValue(val); err != nil {
+	if err := checkValue(val, errCounterNegative, errCounterNaN, errCounterInf); err != nil {
 		m.handleError(err)
 		return
 	}
@@ -106,7 +92,7 @@ func (m *counter) Add(val float64) {
 }
 
 func (m *counter) AddExemplar(ex *Exemplar) {
-	if err := counterValidateValue(ex.Value); err != nil {
+	if err := checkValue(ex.Value, errCounterNegative, errCounterNaN, errCounterInf); err != nil {
 		m.handleError(err)
 		return
 	}
@@ -120,10 +106,7 @@ func (m *counter) AddExemplar(ex *Exemplar) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if m.exemplar == nil {
-		m.exemplar = new(Exemplar)
-	}
-	m.exemplar.copyFrom(ex)
+	m.exemplar = ex.clone()
 	m.total += ex.Value
 }
 
@@ -133,14 +116,11 @@ func (m *counter) Reset(opts CounterOptions) {
 
 	m.total = 0
 	m.created = opts.CreatedAt
-	m.onError = opts.OnError
+	m.setErrorHandler(opts.OnError)
 	m.exemplar = nil
 
 	if m.created.IsZero() {
 		m.created = time.Now()
-	}
-	if m.onError == nil {
-		m.onError = WarnOnError
 	}
 }
 
@@ -165,12 +145,6 @@ func (m *counter) Exemplar() *Exemplar {
 	return x
 }
 
-func (m *counter) handleError(err error) {
-	m.mu.RLock()
-	m.onError(err)
-	m.mu.RUnlock()
-}
-
 type nullCounter struct{}
 
 func (nullCounter) AppendPoints(dst []MetricPoint, _ *Desc) ([]MetricPoint, error) { return dst, nil }
@@ -183,18 +157,7 @@ func (nullCounter) Total() float64          { return 0.0 }
 func (nullCounter) Exemplar() *Exemplar     { return nil }
 
 var (
-	errCounterNegative = fmt.Errorf("counters must be monotonically non-decreasing")
-	errCounterNaN      = fmt.Errorf("counters cannot accept NaN values")
-	errCounterInf      = fmt.Errorf("counters cannot accept infinity values")
+	errCounterNegative = errors.New("counters must be monotonically non-decreasing")
+	errCounterNaN      = errors.New("counters cannot accept NaN values")
+	errCounterInf      = errors.New("counters cannot accept infinity values")
 )
-
-func counterValidateValue(val float64) error {
-	if val < 0 {
-		return errCounterNegative
-	} else if math.IsNaN(val) {
-		return errCounterNaN
-	} else if math.IsInf(val, 1) {
-		return errCounterInf
-	}
-	return nil
-}

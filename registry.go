@@ -1,9 +1,9 @@
 package openmetrics
 
 import (
-	"bufio"
 	"fmt"
 	"io"
+	"slices"
 	"sync"
 	"time"
 )
@@ -17,23 +17,33 @@ func (e ErrAlreadyRegistered) Error() string {
 	return fmt.Sprintf("metric %q is already registered", e.Existing.Desc().FullName())
 }
 
-var defaultRegisty = NewRegistry()
+var defaultRegistry = NewRegistry()
 
 // A Registry registers metric families and periodically collects their states.
 type Registry struct {
-	// Custom error handler, defaults to WarnOnError.
+	// Custom error handler, defaults to WarnOnError. Set it before registering
+	// metrics: each family and metric keeps the handler it was created with.
 	OnError ErrorHandler
 
+	now     func() time.Time
+	sorted  bool      // see NewConsistentRegistry
+	scrapes sync.Pool // *scrape, so concurrent WriteTo calls do not wait for each other
+
+	mu   sync.Mutex // guards fams and byID; never held while writing
 	fams []*metricFamily
-	snap snapshot
-	bw   bufferedWriter
-	now  func() time.Time
-	mu   sync.Mutex
+	byID map[uint64]*metricFamily
+}
+
+// scrape holds the buffers of one WriteTo call.
+type scrape struct {
+	snap  snapshot
+	bw    bufferedWriter
+	count countingWriter
 }
 
 // DefaultRegistry returns the default registry instance.
 func DefaultRegistry() *Registry {
-	return defaultRegisty
+	return defaultRegistry
 }
 
 // NewRegistry returns a new registry instance.
@@ -48,66 +58,34 @@ func NewRegistry() *Registry {
 func NewConsistentRegistry(now func() time.Time) *Registry {
 	reg := NewRegistry()
 	reg.now = now
-	reg.snap.cos = uint64Slice{}
+	reg.sorted = true
 	return reg
 }
 
 // AddCounter registers a counter.
 func (r *Registry) AddCounter(desc Desc) (CounterFamily, error) {
-	if err := desc.Validate(); err != nil {
+	fam, err := addFamily(r, desc, CounterType, Counter(nullCounter{}), func() (Metric, error) {
+		return NewCounter(CounterOptions{CreatedAt: r.now(), OnError: r.onError()}), nil
+	})
+	if err != nil {
 		return nil, err
 	}
-
-	fam := counterFamily{metricFamily: metricFamily{
-		desc: desc,
-		mt:   CounterType,
-		factory: func() (Metric, error) {
-			return NewCounter(CounterOptions{CreatedAt: r.now(), OnError: r.onError()}), nil
-		},
-		onError: r.onError(),
-	}}
-	if err := r.register(&fam.metricFamily); err != nil {
-		return nil, err
-	}
-
-	return &fam, nil
+	return fam, nil
 }
 
 // Counter registers a counter. It panics on errors.
 func (r *Registry) Counter(desc Desc) CounterFamily {
-	fam, err := r.AddCounter(desc)
-	if err != nil {
-		panic(err)
-	}
-	return fam
+	return must(r.AddCounter(desc))
 }
 
 // AddGauge registers a gauge.
 func (r *Registry) AddGauge(desc Desc) (GaugeFamily, error) {
-	if err := desc.Validate(); err != nil {
-		return nil, err
-	}
-
-	fam := gaugeFamily{metricFamily: metricFamily{
-		desc:    desc,
-		mt:      GaugeType,
-		factory: func() (Metric, error) { return NewGauge(GaugeOptions{}), nil },
-		onError: r.onError(),
-	}}
-	if err := r.register(&fam.metricFamily); err != nil {
-		return nil, err
-	}
-
-	return &fam, nil
+	return r.addGauge(desc, GaugeType)
 }
 
 // Gauge registers a gauge. It panics on errors.
 func (r *Registry) Gauge(desc Desc) GaugeFamily {
-	fam, err := r.AddGauge(desc)
-	if err != nil {
-		panic(err)
-	}
-	return fam
+	return must(r.AddGauge(desc))
 }
 
 // AddHistogram registers a histogram.
@@ -118,214 +96,158 @@ func (r *Registry) Gauge(desc Desc) GaugeFamily {
 // When len(bounds) is 0 the histogram will be created with a single bucket with
 // an +Inf threshold.
 func (r *Registry) AddHistogram(desc Desc, bounds []float64) (HistogramFamily, error) {
-	if err := desc.Validate(); err != nil {
-		return nil, err
-	}
-
 	// instant sanity check
 	if err := histogramValidateBounds(bounds); err != nil {
 		return nil, err
 	}
 
-	fam := histogramFamily{metricFamily: metricFamily{
-		desc: desc,
-		mt:   HistogramType,
-		factory: func() (Metric, error) {
-			return NewHistogram(bounds, HistogramOptions{CreatedAt: r.now(), OnError: r.onError()})
-		},
-		onError: r.onError(),
-	}}
-	if err := r.register(&fam.metricFamily); err != nil {
+	bounds = slices.Clone(bounds) // the caller may change theirs later
+	fam, err := addFamily(r, desc, HistogramType, Histogram(nullHistogram{}), func() (Metric, error) {
+		return NewHistogram(bounds, HistogramOptions{CreatedAt: r.now(), OnError: r.onError()})
+	})
+	if err != nil {
 		return nil, err
 	}
-
-	return &fam, nil
+	return fam, nil
 }
 
-// Histogram registers a histogram. It panics on errors.
-//
-// The bucket boundaries for that are described
-// by the bounds. Each boundary defines the upper threshold bound of a bucket.
-//
-// When len(bounds) is 0 the histogram will be created with a single bucket with
-// an +Inf threshold.
+// Histogram registers a histogram. It panics on errors. See AddHistogram.
 func (r *Registry) Histogram(desc Desc, bounds []float64) HistogramFamily {
-	fam, err := r.AddHistogram(desc, bounds)
-	if err != nil {
-		panic(err)
-	}
-	return fam
+	return must(r.AddHistogram(desc, bounds))
 }
 
 // AddInfo registers an info.
 func (r *Registry) AddInfo(desc Desc) (InfoFamily, error) {
-	if err := desc.Validate(); err != nil {
+	fam, err := addFamily(r, desc, InfoType, Info(nullInfo{}), func() (Metric, error) {
+		return NewInfo(InfoOptions{}), nil
+	})
+	if err != nil {
 		return nil, err
 	}
-
-	fam := infoFamily{metricFamily: metricFamily{
-		desc:    desc,
-		mt:      InfoType,
-		factory: func() (Metric, error) { return NewInfo(InfoOptions{}), nil },
-		onError: r.onError(),
-	}}
-	if err := r.register(&fam.metricFamily); err != nil {
-		return nil, err
-	}
-
-	return &fam, nil
+	return fam, nil
 }
 
 // Info registers an info. It panics on errors.
 func (r *Registry) Info(desc Desc) InfoFamily {
-	fam, err := r.AddInfo(desc)
-	if err != nil {
-		panic(err)
-	}
-	return fam
+	return must(r.AddInfo(desc))
 }
 
 // AddStateSet registers a state set.
 func (r *Registry) AddStateSet(desc Desc, names []string) (StateSetFamily, error) {
-	if err := desc.Validate(); err != nil {
+	names = slices.Clone(names) // the caller may change theirs later
+	fam, err := addFamily(r, desc, StateSetType, StateSet(nullStateSet{}), func() (Metric, error) {
+		return NewStateSet(names, StateSetOptions{OnError: r.onError()}), nil
+	})
+	if err != nil {
 		return nil, err
 	}
-
-	fam := stateSetFamily{metricFamily: metricFamily{
-		desc: desc,
-		mt:   StateSetType,
-		factory: func() (Metric, error) {
-			return NewStateSet(names, StateSetOptions{OnError: r.onError()}), nil
-		},
-		onError: r.onError(),
-	}}
-	if err := r.register(&fam.metricFamily); err != nil {
-		return nil, err
-	}
-
-	return &fam, nil
+	return fam, nil
 }
 
 // StateSet registers a state set. It panics on errors.
 func (r *Registry) StateSet(desc Desc, names []string) StateSetFamily {
-	fam, err := r.AddStateSet(desc, names)
-	if err != nil {
-		panic(err)
-	}
-	return fam
+	return must(r.AddStateSet(desc, names))
 }
 
 // AddSummary registers a summary.
 func (r *Registry) AddSummary(desc Desc) (SummaryFamily, error) {
-	if err := desc.Validate(); err != nil {
+	fam, err := addFamily(r, desc, SummaryType, Summary(nullSummary{}), func() (Metric, error) {
+		return NewSummary(SummaryOptions{CreatedAt: r.now(), OnError: r.onError()})
+	})
+	if err != nil {
 		return nil, err
 	}
-
-	fam := summaryFamily{metricFamily: metricFamily{
-		desc: desc,
-		mt:   SummaryType,
-		factory: func() (Metric, error) {
-			return NewSummary(SummaryOptions{CreatedAt: r.now(), OnError: r.onError()})
-		},
-		onError: r.onError(),
-	}}
-	if err := r.register(&fam.metricFamily); err != nil {
-		return nil, err
-	}
-
-	return &fam, nil
+	return fam, nil
 }
 
 // Summary registers a summary. It panics on errors.
 func (r *Registry) Summary(desc Desc) SummaryFamily {
-	fam, err := r.AddSummary(desc)
-	if err != nil {
-		panic(err)
-	}
-	return fam
+	return must(r.AddSummary(desc))
 }
 
 // AddUnknown registers an unknown.
 func (r *Registry) AddUnknown(desc Desc) (GaugeFamily, error) {
-	if err := desc.Validate(); err != nil {
-		return nil, err
-	}
-
-	fam := gaugeFamily{metricFamily: metricFamily{
-		desc:    desc,
-		mt:      UnknownType,
-		factory: func() (Metric, error) { return NewGauge(GaugeOptions{}), nil },
-		onError: r.onError(),
-	}}
-	if err := r.register(&fam.metricFamily); err != nil {
-		return nil, err
-	}
-
-	return &fam, nil
+	return r.addGauge(desc, UnknownType)
 }
 
 // Unknown registers an unknown. It panics on errors.
 func (r *Registry) Unknown(desc Desc) GaugeFamily {
-	fam, err := r.AddUnknown(desc)
-	if err != nil {
-		panic(err)
-	}
-	return fam
+	return must(r.AddUnknown(desc))
 }
 
 // WriteTo implements io.WriterTo interface.
 func (r *Registry) WriteTo(w io.Writer) (int64, error) {
-	var total int64
-
+	// fams is only appended to, so this copy stays valid without the lock.
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	fams := r.fams
+	r.mu.Unlock()
 
-	if r.bw.Writer == nil {
-		r.bw.Writer = bufio.NewWriter(w)
-	} else {
-		r.bw.Reset(w)
+	sc, _ := r.scrapes.Get().(*scrape)
+	if sc == nil {
+		sc = new(scrape)
 	}
+	defer func() {
+		sc.bw.Reset(nil) // do not keep w alive in the pool
+		sc.count = countingWriter{}
+		r.scrapes.Put(sc)
+	}()
 
-	for _, fam := range r.fams {
-		err := fam.snapshot(&r.snap)
-		if err != nil {
-			return total, err
+	sc.snap.sorted = r.sorted
+	sc.count = countingWriter{w: w}
+	sc.bw.Reset(&sc.count)
+
+	for _, fam := range fams {
+		if err := fam.snapshot(&sc.snap); err != nil {
+			return sc.count.n, err
 		}
-
-		nn, err := r.snap.WriteTo(&r.bw)
-		total += nn
-		if err != nil {
-			return total, err
-		}
+		sc.snap.writeTo(&sc.bw)
 	}
+	_, _ = sc.bw.WriteString("# EOF\n")
 
-	n, err := r.bw.WriteString("# EOF\n")
-	total += int64(n)
-	if err != nil {
-		return total, err
-	}
-
-	if err := r.bw.Flush(); err != nil {
-		return total, err
-	}
-
-	return total, nil
+	err := sc.bw.Flush()
+	return sc.count.n, err
 }
 
-func (r *Registry) register(fam *metricFamily) error {
-	uid := fam.desc.calcID()
+func (r *Registry) addGauge(desc Desc, mt MetricType) (GaugeFamily, error) {
+	fam, err := addFamily(r, desc, mt, Gauge(nullGauge{}), func() (Metric, error) {
+		return NewGauge(GaugeOptions{}), nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return fam, nil
+}
+
+// addFamily validates desc and registers a new family. The Add* methods check
+// the error themselves, so they return a nil interface and not a nil pointer.
+func addFamily[M Metric](r *Registry, desc Desc, mt MetricType, null M, factory func() (Metric, error)) (*family[M], error) {
+	if err := desc.Validate(); err != nil {
+		return nil, err
+	}
+
+	fam := &family[M]{
+		metricFamily: metricFamily{
+			desc:    desc,
+			id:      desc.calcID(),
+			mt:      mt,
+			factory: factory,
+			onError: r.onError(),
+		},
+		null: null,
+	}
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	for _, fam := range r.fams {
-		if fam.ID() == uid {
-			return ErrAlreadyRegistered{Existing: fam}
-		}
+	if existing, ok := r.byID[fam.id]; ok {
+		return nil, ErrAlreadyRegistered{Existing: existing}
 	}
-
-	r.fams = append(r.fams, fam)
-	return nil
+	if r.byID == nil {
+		r.byID = make(map[uint64]*metricFamily)
+	}
+	r.byID[fam.id] = &fam.metricFamily
+	r.fams = append(r.fams, &fam.metricFamily)
+	return fam, nil
 }
 
 func (r *Registry) onError() ErrorHandler {
@@ -333,4 +255,11 @@ func (r *Registry) onError() ErrorHandler {
 		return r.OnError
 	}
 	return WarnOnError
+}
+
+func must[T any](v T, err error) T {
+	if err != nil {
+		panic(err)
+	}
+	return v
 }

@@ -1,12 +1,13 @@
 package openmetrics
 
 import (
-	"fmt"
+	"errors"
 	"time"
 	"unicode/utf8"
 )
 
-// Examplar value.
+// Exemplar is a value with labels and an optional timestamp, attached to a
+// counter or histogram bucket.
 type Exemplar struct {
 	Value     float64
 	Timestamp time.Time
@@ -38,16 +39,20 @@ func (x *Exemplar) Validate() error {
 		}
 	}
 	if numRunes > 128 {
-		return fmt.Errorf("the combined length of the label names and values exceeds 128 characters")
+		return errors.New("the combined length of the label names and values exceeds 128 characters")
 	}
 
 	return nil
 }
 
-func (x *Exemplar) copyFrom(other *Exemplar) {
-	*x = Exemplar{
-		Value:     other.Value,
-		Timestamp: other.Timestamp,
-		Labels:    other.Labels.AppendTo(x.Labels[:0]),
+// clone returns a deep copy, without empty labels. Metrics store a fresh
+// clone on every update and never change it afterwards, so the pointer they
+// hand out (via Exemplar() or a snapshot being written) is safe to read
+// without a lock.
+func (x *Exemplar) clone() *Exemplar {
+	return &Exemplar{
+		Value:     x.Value,
+		Timestamp: x.Timestamp,
+		Labels:    x.Labels.AppendTo(nil),
 	}
 }
