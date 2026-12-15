@@ -18,8 +18,9 @@ func DefaultHandler(opts ...HandlerOption) http.Handler {
 }
 
 type handler struct {
-	reg     *openmetrics.Registry
-	onError openmetrics.ErrorHandler
+	reg      *openmetrics.Registry
+	onError  openmetrics.ErrorHandler
+	compress bool
 }
 
 // NewHandler inits a new handler.
@@ -33,10 +34,7 @@ func NewHandler(reg *openmetrics.Registry, opts ...HandlerOption) http.Handler {
 		reg = openmetrics.DefaultRegistry()
 	}
 
-	var h http.Handler = handler{reg: reg, onError: c.onError}
-	if skip := c.noCompression; !skip {
-		h = withCompression(h)
-	}
+	var h http.Handler = handler{reg: reg, onError: c.onError, compress: !c.noCompression}
 	if n := c.limitConcurrency; n > 0 {
 		h = limitConcurrency(h, n)
 	}
@@ -46,12 +44,32 @@ func NewHandler(reg *openmetrics.Registry, opts ...HandlerOption) http.Handler {
 func (h handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	header := w.Header()
 	header.Set("Content-Type", openmetrics.ContentType)
+	if h.compress {
+		header.Add(headerVary, headerAcceptEncoding)
+	}
 
-	n, err := h.reg.WriteTo(w)
+	var n int64
+	var err error
+	if h.compress && acceptsGzip(r.Header.Values(headerAcceptEncoding)) {
+		header.Set(headerContentEncoding, "gzip")
+
+		z := getGzipWriter(w)
+		defer putGzipWriter(z)
+
+		// gzip buffers: most bytes reach the client only on Close, so its
+		// error (say, the client went away) counts as a write error too.
+		if n, err = h.reg.WriteTo(z); err == nil {
+			err = z.Close()
+		}
+	} else {
+		n, err = h.reg.WriteTo(w)
+	}
+
 	if err != nil && h.onError != nil {
 		h.onError(err)
 	}
 	if err != nil && n == 0 {
+		header.Del(headerContentEncoding) // the error message is plain text
 		msg := "An internal error has occurred:\n\n" + err.Error()
 		http.Error(w, msg, http.StatusInternalServerError)
 	}
@@ -118,24 +136,6 @@ const (
 	headerContentEncoding = "Content-Encoding"
 )
 
-func withCompression(h http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Add(headerVary, headerAcceptEncoding)
-
-		if !acceptsGzip(r.Header.Values(headerAcceptEncoding)) {
-			h.ServeHTTP(w, r)
-			return
-		}
-
-		w.Header().Set(headerContentEncoding, "gzip")
-
-		z := getGzipWriter(w)
-		defer putGzipWriter(z)
-
-		h.ServeHTTP(gzipResponseWriter{ResponseWriter: w, z: z}, r)
-	})
-}
-
 // gzipWriterPool holds only gzip.Writers, never a request's ResponseWriter.
 var gzipWriterPool sync.Pool
 
@@ -148,19 +148,11 @@ func getGzipWriter(w io.Writer) *gzip.Writer {
 	return z
 }
 
+// putGzipWriter returns z to the pool. It does not close z: closing writes
+// the gzip trailer, which must not follow an error response.
 func putGzipWriter(z *gzip.Writer) {
-	_ = z.Close()
 	z.Reset(io.Discard) // do not keep the finished response alive in the pool
 	gzipWriterPool.Put(z)
-}
-
-type gzipResponseWriter struct {
-	http.ResponseWriter
-	z *gzip.Writer
-}
-
-func (w gzipResponseWriter) Write(b []byte) (int, error) {
-	return w.z.Write(b)
 }
 
 // acceptsGzip reports whether the Accept-Encoding values list gzip with a

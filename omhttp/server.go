@@ -39,6 +39,12 @@ func WithRoute(fn func(*http.Request) string) ServerOption {
 // RoutePattern returns the pattern that http.ServeMux matched, without the
 // method: "/users/{id}" for a request to /users/42. It is empty for
 // unmatched requests and for routers that do not set Request.Pattern.
+//
+// ServeMux sets the pattern on the request it gets. So it only reaches
+// InstrumentServer if the middleware wraps the ServeMux directly: a
+// middleware in between that copies the request (r.WithContext,
+// http.StripPrefix) hides it, and every route then shares one series. Put
+// such middleware outside InstrumentServer, or use WithRoute.
 func RoutePattern(r *http.Request) string {
 	if _, rest, ok := strings.Cut(r.Pattern, " "); ok {
 		return rest
@@ -55,7 +61,8 @@ func RoutePattern(r *http.Request) string {
 //
 // The _count of the duration histogram is the number of requests. Methods
 // other than the standard ones are recorded as "OTHER", because clients can
-// send any method. An empty route (see RoutePattern) is left out. A request
+// send any method. An empty route is left out; see RoutePattern for where
+// to put the middleware so the route is known. A request
 // whose connection was hijacked (a WebSocket) is recorded with code 101 and
 // the duration of the whole connection.
 //
