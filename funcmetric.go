@@ -34,12 +34,10 @@ func (f *funcFamily) Set(fn func() float64, labelValues ...string) {
 	m.fn.Store(&fn)
 }
 
-// funcMetric is a gauge or counter that reads its value from fn.
+// funcMetric is a gauge or counter (see fam.mt) that reads its value from fn.
 type funcMetric struct {
-	fn      atomic.Pointer[func() float64]
-	suffix  MetricSuffix
-	counter bool // reject negative, NaN and +Inf values
-	onError ErrorHandler
+	fn  atomic.Pointer[func() float64]
+	fam *metricFamily
 }
 
 func (m *funcMetric) AppendPoints(dst []MetricPoint, _ *Desc) ([]MetricPoint, error) {
@@ -49,12 +47,14 @@ func (m *funcMetric) AppendPoints(dst []MetricPoint, _ *Desc) ([]MetricPoint, er
 	}
 
 	val := (*fn)()
-	if m.counter {
-		// Skip the bad value, but do not fail the whole scrape.
-		if err := checkValue(val, errCounterNegative, errCounterNaN, errCounterInf); err != nil {
-			m.onError(err)
-			return dst, nil
-		}
+	if m.fam.mt != CounterType {
+		return append(dst, MetricPoint{Value: val}), nil
 	}
-	return append(dst, MetricPoint{Suffix: m.suffix, Value: val}), nil
+
+	// Skip a bad counter value, but do not fail the whole scrape.
+	if err := checkValue(val, errCounterNegative, errCounterNaN, errCounterInf); err != nil {
+		m.fam.onError(err)
+		return dst, nil
+	}
+	return append(dst, MetricPoint{Suffix: SuffixTotal, Value: val}), nil
 }

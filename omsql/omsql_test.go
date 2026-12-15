@@ -55,3 +55,16 @@ type noConnector struct{}
 
 func (noConnector) Connect(context.Context) (driver.Conn, error) { return nil, errors.New("no driver") }
 func (noConnector) Driver() driver.Driver                        { return nil }
+
+func TestRegister_conflict(t *testing.T) {
+	db := sql.OpenDB(noConnector{})
+	defer func() { _ = db.Close() }()
+
+	// The user's own family of the same name, with other labels.
+	reg := openmetrics.NewRegistry()
+	reg.GaugeFunc(openmetrics.Desc{Name: "go_sql_open_connections", Labels: []string{"pool"}})
+
+	if err := omsql.Register(reg, "main", db); !errors.As(err, new(openmetrics.ErrAlreadyRegistered)) {
+		t.Fatalf("expected ErrAlreadyRegistered, got %v", err)
+	}
+}

@@ -1,6 +1,7 @@
 package omhttp
 
 import (
+	"cmp"
 	"net/http"
 	"strconv"
 	"strings"
@@ -39,6 +40,12 @@ func WithRoute(fn func(*http.Request) string) ServerOption {
 // RoutePattern returns the pattern that http.ServeMux matched, without the
 // method: "/users/{id}" for a request to /users/42. It is empty for
 // unmatched requests and for routers that do not set Request.Pattern.
+//
+// ServeMux sets the pattern on the request it gets. So it only reaches
+// InstrumentServer if the middleware wraps the ServeMux directly: a
+// middleware in between that copies the request (r.WithContext,
+// http.StripPrefix) hides it, and every route then shares one series. Put
+// such middleware outside InstrumentServer, or use WithRoute.
 func RoutePattern(r *http.Request) string {
 	if _, rest, ok := strings.Cut(r.Pattern, " "); ok {
 		return rest
@@ -55,7 +62,8 @@ func RoutePattern(r *http.Request) string {
 //
 // The _count of the duration histogram is the number of requests. Methods
 // other than the standard ones are recorded as "OTHER", because clients can
-// send any method. An empty route (see RoutePattern) is left out. A request
+// send any method. An empty route is left out; see RoutePattern for where
+// to put the middleware so the route is known. A request
 // whose connection was hijacked (a WebSocket) is recorded with code 101 and
 // the duration of the whole connection.
 //
@@ -99,19 +107,18 @@ func InstrumentServer(reg *openmetrics.Registry, opts ...ServerOption) (func(htt
 	active := inFlight.With()
 	active.Set(0) // show 0, not nothing, before the first request
 
+	record := Instrument(func(r *http.Request, status, bytes int, elapsed time.Duration) {
+		// Status 0: the handler wrote nothing, so net/http sent 200.
+		method, route, code := normalizeMethod(r.Method), c.route(r), strconv.Itoa(cmp.Or(status, http.StatusOK))
+		duration.With(method, route, code).Observe(elapsed.Seconds())
+		body.With(method, route, code).Add(float64(bytes))
+	})
 	return func(next http.Handler) http.Handler {
+		h := record(next)
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			active.Add(1)
 			defer active.Add(-1)
-
-			ww := NewResponseWriter(w, r.ProtoMajor)
-			start := time.Now()
-			next.ServeHTTP(ww, r)
-			elapsed := time.Since(start)
-
-			method, route, code := normalizeMethod(r.Method), c.route(r), statusCode(ww.Status())
-			duration.With(method, route, code).Observe(elapsed.Seconds())
-			body.With(method, route, code).Add(float64(ww.BytesWritten()))
+			h.ServeHTTP(w, r)
 		})
 	}, nil
 }
@@ -123,25 +130,4 @@ func normalizeMethod(m string) string {
 		return m
 	}
 	return "OTHER"
-}
-
-// statusCodes holds the labels of all valid codes, so requests do not
-// allocate one.
-var statusCodes = func() (codes [600]string) {
-	for i := 100; i < len(codes); i++ {
-		codes[i] = strconv.Itoa(i)
-	}
-	return
-}()
-
-// statusCode returns the label for code. 0 means the handler wrote nothing,
-// so net/http sent 200.
-func statusCode(code int) string {
-	if code == 0 {
-		return "200"
-	}
-	if code > 0 && code < len(statusCodes) && statusCodes[code] != "" {
-		return statusCodes[code]
-	}
-	return strconv.Itoa(code)
 }

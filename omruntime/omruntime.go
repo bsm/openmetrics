@@ -9,47 +9,53 @@ import (
 	"runtime"
 	"runtime/debug"
 	"runtime/metrics"
-	"runtime/pprof"
+	"slices"
 
 	"github.com/bsm/openmetrics"
 )
 
-// sources maps each metric to the runtime/metrics values it adds up.
 type source struct {
-	desc    openmetrics.Desc
-	counter bool
-	names   []string
+	desc openmetrics.Desc
+	mt   openmetrics.MetricType
+	read func() float64 // nil: not supported by this Go version
 }
 
+var (
+	gauge   = openmetrics.GaugeType
+	counter = openmetrics.CounterType
+)
+
 var sources = []source{
-	{desc: openmetrics.Desc{Name: "go_goroutines", Help: "Number of goroutines that currently exist."},
-		names: []string{"/sched/goroutines:goroutines"}},
-	{desc: openmetrics.Desc{Name: "go_sched_gomaxprocs", Unit: "threads", Help: "The current runtime.GOMAXPROCS setting."},
-		names: []string{"/sched/gomaxprocs:threads"}},
-	{desc: openmetrics.Desc{Name: "go_memstats_sys", Unit: "bytes", Help: "Bytes of memory obtained from the OS."},
-		names: []string{"/memory/classes/total:bytes"}},
-	{desc: openmetrics.Desc{Name: "go_memstats_heap_alloc", Unit: "bytes", Help: "Heap bytes allocated and still in use."},
-		names: []string{"/memory/classes/heap/objects:bytes"}},
-	{desc: openmetrics.Desc{Name: "go_memstats_heap_inuse", Unit: "bytes", Help: "Heap bytes in in-use spans."},
-		names: []string{"/memory/classes/heap/objects:bytes", "/memory/classes/heap/unused:bytes"}},
-	{desc: openmetrics.Desc{Name: "go_memstats_heap_idle", Unit: "bytes", Help: "Heap bytes waiting to be used."},
-		names: []string{"/memory/classes/heap/released:bytes", "/memory/classes/heap/free:bytes"}},
-	{desc: openmetrics.Desc{Name: "go_memstats_heap_released", Unit: "bytes", Help: "Heap bytes released to the OS."},
-		names: []string{"/memory/classes/heap/released:bytes"}},
-	{desc: openmetrics.Desc{Name: "go_memstats_heap_objects", Help: "Number of allocated heap objects."},
-		names: []string{"/gc/heap/objects:objects"}},
-	{desc: openmetrics.Desc{Name: "go_memstats_stack_inuse", Unit: "bytes", Help: "Bytes in use by the stack allocator."},
-		names: []string{"/memory/classes/heap/stacks:bytes"}},
-	{desc: openmetrics.Desc{Name: "go_memstats_next_gc", Unit: "bytes", Help: "Heap size target for the next GC cycle."},
-		names: []string{"/gc/heap/goal:bytes"}},
-	{desc: openmetrics.Desc{Name: "go_memstats_alloc", Unit: "bytes", Help: "Total heap bytes allocated, even if freed."},
-		counter: true, names: []string{"/gc/heap/allocs:bytes"}},
-	{desc: openmetrics.Desc{Name: "go_memstats_mallocs", Help: "Total number of heap objects allocated."},
-		counter: true, names: []string{"/gc/heap/allocs:objects", "/gc/heap/tiny/allocs:objects"}},
-	{desc: openmetrics.Desc{Name: "go_memstats_frees", Help: "Total number of heap objects freed."},
-		counter: true, names: []string{"/gc/heap/frees:objects", "/gc/heap/tiny/allocs:objects"}},
-	{desc: openmetrics.Desc{Name: "go_gc_cycles", Help: "Total number of completed GC cycles."},
-		counter: true, names: []string{"/gc/cycles/total:gc-cycles"}},
+	{openmetrics.Desc{Name: "go_goroutines", Help: "Number of goroutines that currently exist."},
+		gauge, sum("/sched/goroutines:goroutines")},
+	{openmetrics.Desc{Name: "go_threads", Help: "Number of OS threads created."},
+		gauge, threads},
+	{openmetrics.Desc{Name: "go_sched_gomaxprocs", Unit: "threads", Help: "The current runtime.GOMAXPROCS setting."},
+		gauge, sum("/sched/gomaxprocs:threads")},
+	{openmetrics.Desc{Name: "go_memstats_sys", Unit: "bytes", Help: "Bytes of memory obtained from the OS."},
+		gauge, sum("/memory/classes/total:bytes")},
+	{openmetrics.Desc{Name: "go_memstats_heap_alloc", Unit: "bytes", Help: "Heap bytes allocated and still in use."},
+		gauge, sum("/memory/classes/heap/objects:bytes")},
+	{openmetrics.Desc{Name: "go_memstats_heap_inuse", Unit: "bytes", Help: "Heap bytes in in-use spans."},
+		gauge, sum("/memory/classes/heap/objects:bytes", "/memory/classes/heap/unused:bytes")},
+	{openmetrics.Desc{Name: "go_memstats_heap_idle", Unit: "bytes", Help: "Heap bytes waiting to be used."},
+		gauge, sum("/memory/classes/heap/released:bytes", "/memory/classes/heap/free:bytes")},
+	{openmetrics.Desc{Name: "go_memstats_heap_released", Unit: "bytes", Help: "Heap bytes released to the OS."},
+		gauge, sum("/memory/classes/heap/released:bytes")},
+	{openmetrics.Desc{Name: "go_memstats_heap_objects", Help: "Number of allocated heap objects."},
+		gauge, sum("/gc/heap/objects:objects")},
+	{openmetrics.Desc{Name: "go_memstats_stack_inuse", Unit: "bytes", Help: "Bytes in use by the stack allocator."},
+		gauge, sum("/memory/classes/heap/stacks:bytes")},
+	{openmetrics.Desc{Name: "go_memstats_next_gc", Unit: "bytes", Help: "Heap size target for the next GC cycle."},
+		gauge, sum("/gc/heap/goal:bytes")},
+	{openmetrics.Desc{Name: "go_memstats_alloc", Unit: "bytes", Help: "Total heap bytes allocated, even if freed."},
+		counter, sum("/gc/heap/allocs:bytes")},
+	{openmetrics.Desc{Name: "go_memstats_mallocs", Help: "Total number of heap objects allocated."},
+		counter, sum("/gc/heap/allocs:objects", "/gc/heap/tiny/allocs:objects")},
+	{openmetrics.Desc{Name: "go_memstats_frees", Help: "Total number of heap objects freed."},
+		counter, sum("/gc/heap/frees:objects", "/gc/heap/tiny/allocs:objects")},
+	{openmetrics.Desc{Name: "go_gc_cycles", Help: "Total number of completed GC cycles."},
+		counter, sum("/gc/cycles/total:gc-cycles")},
 }
 
 // Register adds Go runtime and build metrics to reg (the default registry if
@@ -68,33 +74,21 @@ func Register(reg *openmetrics.Registry) error {
 		reg = openmetrics.DefaultRegistry()
 	}
 
-	supported := make(map[string]bool)
-	for _, d := range metrics.All() {
-		supported[d.Name] = true
-	}
-
 	for _, src := range sources {
-		if !allSupported(supported, src.names) {
+		if src.read == nil {
 			continue // dropped by a newer Go version; leave the metric out
 		}
 
 		add := reg.AddGaugeFunc
-		if src.counter {
+		if src.mt == openmetrics.CounterType {
 			add = reg.AddCounterFunc
 		}
 		fam, err := add(src.desc)
 		if err != nil {
 			return err
 		}
-		fam.Set(readSum(src.names))
+		fam.Set(src.read)
 	}
-
-	threads, err := reg.AddGaugeFunc(openmetrics.Desc{Name: "go_threads", Help: "Number of OS threads created."})
-	if err != nil {
-		return err
-	}
-	threadCreate := pprof.Lookup("threadcreate")
-	threads.Set(func() float64 { return float64(threadCreate.Count()) })
 
 	goInfo, err := reg.AddInfo(openmetrics.Desc{Name: "go", Help: "Information about the Go environment.", Labels: []string{"version"}})
 	if err != nil {
@@ -116,17 +110,17 @@ func Register(reg *openmetrics.Registry) error {
 	return nil
 }
 
-func allSupported(supported map[string]bool, names []string) bool {
+// sum returns a function that reads the named runtime/metrics values (all
+// uint64) and adds them up, or nil if this Go version lacks one of them.
+func sum(names ...string) func() float64 {
 	for _, name := range names {
-		if !supported[name] {
-			return false
+		if !slices.ContainsFunc(metrics.All(), func(d metrics.Description) bool {
+			return d.Name == name && d.Kind == metrics.KindUint64
+		}) {
+			return nil
 		}
 	}
-	return true
-}
 
-// readSum returns a function that reads the named values and adds them up.
-func readSum(names []string) func() float64 {
 	return func() float64 {
 		// A new slice per call: scrapes can run at the same time.
 		samples := make([]metrics.Sample, len(names))
@@ -135,15 +129,16 @@ func readSum(names []string) func() float64 {
 		}
 		metrics.Read(samples)
 
-		var sum float64
+		var total float64
 		for _, s := range samples {
-			switch s.Value.Kind() {
-			case metrics.KindUint64:
-				sum += float64(s.Value.Uint64())
-			case metrics.KindFloat64:
-				sum += s.Value.Float64()
-			}
+			total += float64(s.Value.Uint64())
 		}
-		return sum
+		return total
 	}
+}
+
+// threads returns the number of OS threads created, as client_golang does.
+func threads() float64 {
+	n, _ := runtime.ThreadCreateProfile(nil)
+	return float64(n)
 }
