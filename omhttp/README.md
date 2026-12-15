@@ -43,7 +43,41 @@ func main() {
 }
 ```
 
-To instrument HTTP servers:
+To instrument HTTP servers with standard metrics (request duration, response size and requests in flight, by method, route and status code):
+
+```go
+package main
+
+import (
+	"io"
+	"net/http"
+
+	"github.com/bsm/openmetrics"
+	"github.com/bsm/openmetrics/omhttp"
+)
+
+func main() {
+	reg := openmetrics.NewRegistry()	// or, nil for openmetrics.DefaultRegistry()
+
+	// Register the metrics and init the middleware, once.
+	middleware, err := omhttp.InstrumentServer(reg)
+	if err != nil {
+		panic(err)
+	}
+
+	// Routes registered with patterns get a route label, e.g. "/users/{id}".
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /users/{id}", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "User "+r.PathValue("id"))
+	})
+	mux.Handle("GET /metrics", omhttp.NewHandler(reg))
+
+	srv := &http.Server{Addr: ":8080", Handler: middleware(mux)}
+	_ = srv	// srv.ListenAndServe()
+}
+```
+
+For custom instrumentation:
 
 ```go
 package main

@@ -31,7 +31,7 @@ func Instrument(fn InstrumentFunc) func(http.Handler) http.Handler {
 type ResponseWriter interface {
 	http.ResponseWriter
 	// Status returns the HTTP status of the request, or 0 if one has not
-	// yet been sent.
+	// yet been sent. It is 101 after a successful Hijack without a status.
 	Status() int
 	// BytesWritten returns the total number of bytes sent to the client.
 	BytesWritten() int
@@ -128,8 +128,15 @@ func (rw *responseWriter) flush() error {
 	return http.NewResponseController(rw.ResponseWriter).Flush()
 }
 
+// hijack records 101 Switching Protocols when the handler takes over the
+// connection without sending a status (as WebSocket libraries do), so the
+// request is not counted as a 200.
 func (rw *responseWriter) hijack() (net.Conn, *bufio.ReadWriter, error) {
-	return http.NewResponseController(rw.ResponseWriter).Hijack()
+	conn, buf, err := http.NewResponseController(rw.ResponseWriter).Hijack()
+	if err == nil && rw.code == 0 {
+		rw.code = http.StatusSwitchingProtocols
+	}
+	return conn, buf, err
 }
 
 type flushResponseWriter struct{ responseWriter }

@@ -8,7 +8,13 @@ OpenMetrics is a standalone, dependency-free implementation of [OpenMetrics v1.0
 
 ## Example
 
-To expose metrics on a HTTP server endpoint and to instrument HTTP servers, please see examples in the [omhttp](./omhttp/) package.
+Helper packages:
+
+- [omhttp](./omhttp/): expose metrics on an HTTP endpoint and instrument HTTP servers.
+- [omruntime](./omruntime/): Go runtime and build metrics.
+- [omsql](./omsql/): `database/sql` connection pool metrics.
+
+Values that already exist elsewhere can be read on every scrape with `Registry.GaugeFunc` and `Registry.CounterFunc`, instead of being copied into a gauge or counter.
 
 ```go
 import(

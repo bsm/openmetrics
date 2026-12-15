@@ -9,6 +9,9 @@ import (
 )
 
 // ErrAlreadyRegistered is returned when a metric is already registered.
+// Existing is the registered family, for example a CounterFamily, so callers
+// can reuse it: errors.AsType[ErrAlreadyRegistered](err), then
+// e.Existing.(CounterFamily).
 type ErrAlreadyRegistered struct {
 	Existing MetricFamily
 }
@@ -31,7 +34,7 @@ type Registry struct {
 
 	mu   sync.Mutex // guards fams and byID; never held while writing
 	fams []*metricFamily
-	byID map[uint64]*metricFamily
+	byID map[uint64]MetricFamily
 }
 
 // scrape holds the buffers of one WriteTo call.
@@ -165,6 +168,29 @@ func (r *Registry) Summary(desc Desc) SummaryFamily {
 	return must(r.AddSummary(desc))
 }
 
+// AddGaugeFunc registers a family of gauges whose values are read from
+// functions on every scrape. See FuncFamily.
+func (r *Registry) AddGaugeFunc(desc Desc) (FuncFamily, error) {
+	return r.addFunc(desc, GaugeType, false)
+}
+
+// GaugeFunc registers a family of function gauges. It panics on errors.
+func (r *Registry) GaugeFunc(desc Desc) FuncFamily {
+	return must(r.AddGaugeFunc(desc))
+}
+
+// AddCounterFunc registers a family of counters whose totals are read from
+// functions on every scrape. See FuncFamily. The functions must return
+// totals that never go down. Counters read this way have no _created sample.
+func (r *Registry) AddCounterFunc(desc Desc) (FuncFamily, error) {
+	return r.addFunc(desc, CounterType, true)
+}
+
+// CounterFunc registers a family of function counters. It panics on errors.
+func (r *Registry) CounterFunc(desc Desc) FuncFamily {
+	return must(r.AddCounterFunc(desc))
+}
+
 // AddUnknown registers an unknown.
 func (r *Registry) AddUnknown(desc Desc) (GaugeFamily, error) {
 	return r.addGauge(desc, UnknownType)
@@ -218,36 +244,56 @@ func (r *Registry) addGauge(desc Desc, mt MetricType) (GaugeFamily, error) {
 	return fam, nil
 }
 
+func (r *Registry) addFunc(desc Desc, mt MetricType, counter bool) (FuncFamily, error) {
+	suffix := SuffixEmpty
+	if counter {
+		suffix = SuffixTotal
+	}
+
+	fam := new(funcFamily)
+	if err := r.register(fam, &fam.metricFamily, desc, mt, func() (Metric, error) {
+		return &funcMetric{suffix: suffix, counter: counter, onError: r.onError()}, nil
+	}); err != nil {
+		return nil, err
+	}
+	return fam, nil
+}
+
 // addFamily validates desc and registers a new family. The Add* methods check
 // the error themselves, so they return a nil interface and not a nil pointer.
 func addFamily[M Metric](r *Registry, desc Desc, mt MetricType, null M, factory func() (Metric, error)) (*family[M], error) {
-	if err := desc.Validate(); err != nil {
+	fam := &family[M]{null: null}
+	if err := r.register(fam, &fam.metricFamily, desc, mt, factory); err != nil {
 		return nil, err
 	}
+	return fam, nil
+}
 
-	fam := &family[M]{
-		metricFamily: metricFamily{
-			desc:    desc,
-			id:      desc.calcID(),
-			mt:      mt,
-			factory: factory,
-			onError: r.onError(),
-		},
-		null: null,
+// register validates desc, fills base (the metricFamily inside fam) and adds
+// fam to the registry.
+func (r *Registry) register(fam MetricFamily, base *metricFamily, desc Desc, mt MetricType, factory func() (Metric, error)) error {
+	if err := desc.Validate(); err != nil {
+		return err
 	}
+
+	base.desc = desc
+	base.id = desc.calcID()
+	base.mt = mt
+	base.factory = factory
+	base.onError = r.onError()
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	if existing, ok := r.byID[fam.id]; ok {
-		return nil, ErrAlreadyRegistered{Existing: existing}
+	if existing, ok := r.byID[base.id]; ok {
+		return ErrAlreadyRegistered{Existing: existing}
 	}
 	if r.byID == nil {
-		r.byID = make(map[uint64]*metricFamily)
+		r.byID = make(map[uint64]MetricFamily)
 	}
-	r.byID[fam.id] = &fam.metricFamily
-	r.fams = append(r.fams, &fam.metricFamily)
-	return fam, nil
+	r.byID[base.id] = fam
+	r.fams = append(r.fams, base)
+	return nil
 }
 
 func (r *Registry) onError() ErrorHandler {

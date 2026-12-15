@@ -75,3 +75,26 @@ func ExampleExemplar() {
 		})
 	}
 }
+
+func ExampleRegistry_GaugeFunc() {
+	reg := openmetrics.NewConsistentRegistry(mockNow) // or, openmetrics.DefaultRegistry()
+
+	// The value is read on every scrape: no need to copy it into a gauge.
+	queue := make(chan int, 10)
+	reg.GaugeFunc(openmetrics.Desc{
+		Name: "queue_length",
+		Help: "A gauge func example",
+	}).Set(func() float64 { return float64(len(queue)) })
+
+	queue <- 1
+	queue <- 2
+	if _, err := reg.WriteTo(os.Stdout); err != nil {
+		panic(err)
+	}
+
+	// Output:
+	// # TYPE queue_length gauge
+	// # HELP queue_length A gauge func example
+	// queue_length 2
+	// # EOF
+}

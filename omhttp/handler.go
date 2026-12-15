@@ -4,6 +4,7 @@ import (
 	"compress/gzip"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,7 +18,8 @@ func DefaultHandler(opts ...HandlerOption) http.Handler {
 }
 
 type handler struct {
-	reg *openmetrics.Registry
+	reg     *openmetrics.Registry
+	onError openmetrics.ErrorHandler
 }
 
 // NewHandler inits a new handler.
@@ -31,7 +33,7 @@ func NewHandler(reg *openmetrics.Registry, opts ...HandlerOption) http.Handler {
 		reg = openmetrics.DefaultRegistry()
 	}
 
-	var h http.Handler = handler{reg: reg}
+	var h http.Handler = handler{reg: reg, onError: c.onError}
 	if skip := c.noCompression; !skip {
 		h = withCompression(h)
 	}
@@ -46,6 +48,9 @@ func (h handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	header.Set("Content-Type", openmetrics.ContentType)
 
 	n, err := h.reg.WriteTo(w)
+	if err != nil && h.onError != nil {
+		h.onError(err)
+	}
 	if err != nil && n == 0 {
 		msg := "An internal error has occurred:\n\n" + err.Error()
 		http.Error(w, msg, http.StatusInternalServerError)
@@ -57,6 +62,7 @@ func (h handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 type handlerConfig struct {
 	noCompression    bool
 	limitConcurrency int
+	onError          openmetrics.ErrorHandler
 }
 
 // A HandlerOption configures the handler.
@@ -72,6 +78,13 @@ func (f inlineHandlerOption) update(c *handlerConfig) { f(c) }
 // body based on Accept-Encoding request headers.
 func NoCompression() HandlerOption {
 	return inlineHandlerOption(func(c *handlerConfig) { c.noCompression = true })
+}
+
+// OnError sets a handler for errors while writing metrics, for example a
+// client that went away mid-scrape. By default they are ignored; the client
+// gets a 500 response if nothing was written yet.
+func OnError(fn openmetrics.ErrorHandler) HandlerOption {
+	return inlineHandlerOption(func(c *handlerConfig) { c.onError = fn })
 }
 
 // LimitConcurrency limits the number of concurrent requests that
@@ -109,7 +122,7 @@ func withCompression(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Add(headerVary, headerAcceptEncoding)
 
-		if accept := r.Header.Get(headerAcceptEncoding); !strings.Contains(accept, "gzip") {
+		if !acceptsGzip(r.Header.Values(headerAcceptEncoding)) {
 			h.ServeHTTP(w, r)
 			return
 		}
@@ -148,4 +161,28 @@ type gzipResponseWriter struct {
 
 func (w gzipResponseWriter) Write(b []byte) (int, error) {
 	return w.z.Write(b)
+}
+
+// acceptsGzip reports whether the Accept-Encoding values list gzip with a
+// quality above 0 ("gzip;q=0" means "not gzip").
+func acceptsGzip(values []string) bool {
+	for _, v := range values {
+		for part := range strings.SplitSeq(v, ",") {
+			coding, params, _ := strings.Cut(part, ";")
+			if strings.EqualFold(strings.TrimSpace(coding), "gzip") {
+				return !zeroQuality(params)
+			}
+		}
+	}
+	return false
+}
+
+func zeroQuality(params string) bool {
+	for p := range strings.SplitSeq(params, ";") {
+		if k, v, ok := strings.Cut(p, "="); ok && strings.EqualFold(strings.TrimSpace(k), "q") {
+			q, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+			return err == nil && q == 0
+		}
+	}
+	return false
 }

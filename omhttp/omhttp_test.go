@@ -1,6 +1,8 @@
 package omhttp_test
 
 import (
+	"bufio"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -48,6 +50,21 @@ func TestNewResponseWriter_unwrap(t *testing.T) {
 	}
 	if _, ok := w.(http.Hijacker); ok {
 		t.Fatal("expected no Hijacker: nothing in the chain supports it")
+	}
+}
+
+// hijackable is a writer whose connection can be taken over.
+type hijackable struct{ http.ResponseWriter }
+
+func (hijackable) Hijack() (net.Conn, *bufio.ReadWriter, error) { return nil, nil, nil }
+
+func TestNewResponseWriter_hijack(t *testing.T) {
+	w := omhttp.NewResponseWriter(hijackable{httptest.NewRecorder()}, 1)
+	if _, _, err := w.(http.Hijacker).Hijack(); err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+	if exp, got := http.StatusSwitchingProtocols, w.Status(); exp != got {
+		t.Fatalf("expected: %v, got: %v", exp, got)
 	}
 }
 

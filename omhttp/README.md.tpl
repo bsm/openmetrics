@@ -23,7 +23,23 @@ import (
 func main() {{ "ExampleNewHandler" | code }}
 ```
 
-To instrument HTTP servers:
+To instrument HTTP servers with standard metrics (request duration, response size and requests in flight, by method, route and status code):
+
+```go
+package main
+
+import (
+	"io"
+	"net/http"
+
+	"github.com/bsm/openmetrics"
+	"github.com/bsm/openmetrics/omhttp"
+)
+
+func main() {{ "ExampleInstrumentServer" | code }}
+```
+
+For custom instrumentation:
 
 ```go
 package main
