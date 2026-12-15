@@ -95,3 +95,23 @@ func ExampleInstrument() {
 	// http_requests_seconds_created{path="/home",status="200"} 1515151515.757576
 	// # EOF
 }
+
+func ExampleInstrumentServer() {
+	reg := openmetrics.NewRegistry() // or, nil for openmetrics.DefaultRegistry()
+
+	// Register the metrics and init the middleware, once.
+	middleware, err := omhttp.InstrumentServer(reg)
+	if err != nil {
+		panic(err)
+	}
+
+	// Routes registered with patterns get a route label, e.g. "/users/{id}".
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /users/{id}", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "User "+r.PathValue("id"))
+	})
+	mux.Handle("GET /metrics", omhttp.NewHandler(reg))
+
+	srv := &http.Server{Addr: ":8080", Handler: middleware(mux)}
+	_ = srv // srv.ListenAndServe()
+}
