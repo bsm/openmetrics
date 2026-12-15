@@ -171,7 +171,7 @@ func (r *Registry) Summary(desc Desc) SummaryFamily {
 // AddGaugeFunc registers a family of gauges whose values are read from
 // functions on every scrape. See FuncFamily.
 func (r *Registry) AddGaugeFunc(desc Desc) (FuncFamily, error) {
-	return r.addFunc(desc, GaugeType, false)
+	return r.addFunc(desc, GaugeType)
 }
 
 // GaugeFunc registers a family of function gauges. It panics on errors.
@@ -183,7 +183,7 @@ func (r *Registry) GaugeFunc(desc Desc) FuncFamily {
 // functions on every scrape. See FuncFamily. The functions must return
 // totals that never go down. Counters read this way have no _created sample.
 func (r *Registry) AddCounterFunc(desc Desc) (FuncFamily, error) {
-	return r.addFunc(desc, CounterType, true)
+	return r.addFunc(desc, CounterType)
 }
 
 // CounterFunc registers a family of function counters. It panics on errors.
@@ -244,15 +244,10 @@ func (r *Registry) addGauge(desc Desc, mt MetricType) (GaugeFamily, error) {
 	return fam, nil
 }
 
-func (r *Registry) addFunc(desc Desc, mt MetricType, counter bool) (FuncFamily, error) {
-	suffix := SuffixEmpty
-	if counter {
-		suffix = SuffixTotal
-	}
-
+func (r *Registry) addFunc(desc Desc, mt MetricType) (FuncFamily, error) {
 	fam := new(funcFamily)
 	if err := r.register(fam, &fam.metricFamily, desc, mt, func() (Metric, error) {
-		return &funcMetric{suffix: suffix, counter: counter, onError: r.onError()}, nil
+		return &funcMetric{fam: &fam.metricFamily}, nil
 	}); err != nil {
 		return nil, err
 	}

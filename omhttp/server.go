@@ -1,6 +1,7 @@
 package omhttp
 
 import (
+	"cmp"
 	"net/http"
 	"strconv"
 	"strings"
@@ -106,19 +107,18 @@ func InstrumentServer(reg *openmetrics.Registry, opts ...ServerOption) (func(htt
 	active := inFlight.With()
 	active.Set(0) // show 0, not nothing, before the first request
 
+	record := Instrument(func(r *http.Request, status, bytes int, elapsed time.Duration) {
+		// Status 0: the handler wrote nothing, so net/http sent 200.
+		method, route, code := normalizeMethod(r.Method), c.route(r), strconv.Itoa(cmp.Or(status, http.StatusOK))
+		duration.With(method, route, code).Observe(elapsed.Seconds())
+		body.With(method, route, code).Add(float64(bytes))
+	})
 	return func(next http.Handler) http.Handler {
+		h := record(next)
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			active.Add(1)
 			defer active.Add(-1)
-
-			ww := NewResponseWriter(w, r.ProtoMajor)
-			start := time.Now()
-			next.ServeHTTP(ww, r)
-			elapsed := time.Since(start)
-
-			method, route, code := normalizeMethod(r.Method), c.route(r), statusCode(ww.Status())
-			duration.With(method, route, code).Observe(elapsed.Seconds())
-			body.With(method, route, code).Add(float64(ww.BytesWritten()))
+			h.ServeHTTP(w, r)
 		})
 	}, nil
 }
@@ -130,25 +130,4 @@ func normalizeMethod(m string) string {
 		return m
 	}
 	return "OTHER"
-}
-
-// statusCodes holds the labels of all valid codes, so requests do not
-// allocate one.
-var statusCodes = func() (codes [600]string) {
-	for i := 100; i < len(codes); i++ {
-		codes[i] = strconv.Itoa(i)
-	}
-	return
-}()
-
-// statusCode returns the label for code. 0 means the handler wrote nothing,
-// so net/http sent 200.
-func statusCode(code int) string {
-	if code == 0 {
-		return "200"
-	}
-	if code > 0 && code < len(statusCodes) && statusCodes[code] != "" {
-		return statusCodes[code]
-	}
-	return strconv.Itoa(code)
 }

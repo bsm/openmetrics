@@ -55,8 +55,8 @@ func TestErrAlreadyRegistered_Existing(t *testing.T) {
 	first := reg.GaugeFunc(Desc{Name: "foo"})
 
 	_, err := reg.AddGaugeFunc(Desc{Name: "foo"})
-	var e ErrAlreadyRegistered
-	if !errors.As(err, &e) {
+	e, ok := errors.AsType[ErrAlreadyRegistered](err)
+	if !ok {
 		t.Fatalf("expected ErrAlreadyRegistered, got %v", err)
 	}
 	if got, ok := e.Existing.(FuncFamily); !ok || got != first {

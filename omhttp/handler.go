@@ -25,7 +25,7 @@ type handler struct {
 
 // NewHandler inits a new handler.
 func NewHandler(reg *openmetrics.Registry, opts ...HandlerOption) http.Handler {
-	var c handlerConfig
+	c := handlerConfig{onError: func(error) {}}
 	for _, o := range opts {
 		o.update(&c)
 	}
@@ -65,7 +65,7 @@ func (h handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		n, err = h.reg.WriteTo(w)
 	}
 
-	if err != nil && h.onError != nil {
+	if err != nil {
 		h.onError(err)
 	}
 	if err != nil && n == 0 {
@@ -102,7 +102,11 @@ func NoCompression() HandlerOption {
 // client that went away mid-scrape. By default they are ignored; the client
 // gets a 500 response if nothing was written yet.
 func OnError(fn openmetrics.ErrorHandler) HandlerOption {
-	return inlineHandlerOption(func(c *handlerConfig) { c.onError = fn })
+	return inlineHandlerOption(func(c *handlerConfig) {
+		if fn != nil {
+			c.onError = fn
+		}
+	})
 }
 
 // LimitConcurrency limits the number of concurrent requests that
