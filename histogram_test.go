@@ -29,6 +29,25 @@ func TestHistogram(t *testing.T) {
 	}
 }
 
+func TestHistogram_Reset(t *testing.T) {
+	met, err := NewHistogram([]float64{1}, HistogramOptions{CreatedAt: mockTime})
+	if err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+	met.ObserveExemplar(&Exemplar{Value: 0.5})
+	met.Reset(HistogramOptions{CreatedAt: mockTime})
+
+	pts, err := met.AppendPoints(nil, &mockDesc)
+	if err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+	for _, pt := range pts[:met.NumBuckets()] {
+		if pt.Value != 0 || pt.Exemplar != nil {
+			t.Errorf("expected bucket %s to be empty, got %+v", pt.Label.Value, pt)
+		}
+	}
+}
+
 func TestNewHistogram(t *testing.T) {
 	t.Run("valid", func(t *testing.T) {
 		examples := [][]float64{
@@ -237,7 +256,7 @@ func BenchmarkHistogram(b *testing.B) {
 		b.Fatalf("expected no error, got %v", err)
 	}
 	b.Run("Observe", func(b *testing.B) {
-		for i := 0; i < b.N; i++ {
+		for b.Loop() {
 			met.Observe(1)
 		}
 	})
@@ -251,14 +270,14 @@ func BenchmarkHistogram(b *testing.B) {
 
 	exemplar := &Exemplar{Value: 1.0, Labels: LabelSet{{Name: "one", Value: "hi"}}}
 	b.Run("ObserveExemplar", func(b *testing.B) {
-		for i := 0; i < b.N; i++ {
+		for b.Loop() {
 			met.ObserveExemplar(exemplar)
 		}
 	})
 
 	pts := []MetricPoint{}
 	b.Run("AppendPoints", func(b *testing.B) {
-		for i := 0; i < b.N; i++ {
+		for b.Loop() {
 			var err error
 			if pts, err = met.AppendPoints(pts[:0], &mockDesc); err != nil {
 				b.Fatalf("expected no error, got %v", err)

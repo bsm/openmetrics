@@ -92,7 +92,7 @@ func BenchmarkSummary(b *testing.B) {
 		b.Fatalf("expected no error, got %v", err)
 	}
 	b.Run("Observe", func(b *testing.B) {
-		for i := 0; i < b.N; i++ {
+		for b.Loop() {
 			met.Observe(1)
 		}
 	})
@@ -106,7 +106,7 @@ func BenchmarkSummary(b *testing.B) {
 
 	pts := []MetricPoint{}
 	b.Run("AppendPoints", func(b *testing.B) {
-		for i := 0; i < b.N; i++ {
+		for b.Loop() {
 			var err error
 			if pts, err = met.AppendPoints(pts[:0], &mockDesc); err != nil {
 				b.Fatalf("expected no error, got %v", err)

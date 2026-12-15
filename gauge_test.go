@@ -90,7 +90,7 @@ func TestGauge_AppendPoints(t *testing.T) {
 func BenchmarkGauge(b *testing.B) {
 	met := NewGauge(GaugeOptions{})
 	b.Run("Add", func(b *testing.B) {
-		for i := 0; i < b.N; i++ {
+		for b.Loop() {
 			met.Add(1.0)
 		}
 	})
@@ -104,7 +104,7 @@ func BenchmarkGauge(b *testing.B) {
 
 	pts := []MetricPoint{}
 	b.Run("AppendPoints", func(b *testing.B) {
-		for i := 0; i < b.N; i++ {
+		for b.Loop() {
 			var err error
 			if pts, err = met.AppendPoints(pts[:0], &mockDesc); err != nil {
 				b.Fatalf("expected no error, got %v", err)

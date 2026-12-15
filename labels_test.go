@@ -37,6 +37,7 @@ func TestLabelSet_Validate(t *testing.T) {
 	t.Run("duplicates names", func(t *testing.T) {
 		examples := []LabelSet{
 			{{Name: "one", Value: "val"}, {Name: "two", Value: "val"}, {Name: "one", Value: "val"}},
+			{{Name: "one", Value: "val"}, {Name: "one", Value: "val"}},
 		}
 
 		for i, ls := range examples {

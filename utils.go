@@ -1,6 +1,7 @@
 package openmetrics
 
 import (
+	"math"
 	"time"
 	"unicode/utf8"
 )
@@ -13,30 +14,16 @@ func isDigit(r rune) bool {
 	return (r >= '0' && r <= '9')
 }
 
-func isValidMetricName(s string) bool {
-	if s == "" {
-		return false
-	}
+func isValidMetricName(s string) bool { return isValidName(s, true) }
+func isValidLabelName(s string) bool  { return isValidName(s, false) }
 
-	for i, r := range s {
-		if isAlpha(r) || r == ':' {
-			continue
-		}
-		if i > 0 && (isDigit(r) || r == '_') {
-			continue
-		}
-		return false
-	}
-
-	return true
-}
-
-func isValidLabelName(s string) bool {
+// isValidName checks a metric (allowColon) or label name.
+func isValidName(s string, allowColon bool) bool {
 	if s == "" {
 		return false
 	}
 	for i, r := range s {
-		if isAlpha(r) {
+		if isAlpha(r) || (allowColon && r == ':') {
 			continue
 		}
 		if i > 0 && (isDigit(r) || r == '_') {
@@ -65,12 +52,19 @@ func isValidMetricHelp(s string) bool {
 	return utf8.ValidString(s)
 }
 
+// checkValue returns the matching error if val is negative, NaN or +Inf.
+func checkValue(val float64, errNegative, errNaN, errInf error) error {
+	switch {
+	case val < 0:
+		return errNegative
+	case math.IsNaN(val):
+		return errNaN
+	case math.IsInf(val, 1):
+		return errInf
+	}
+	return nil
+}
+
 func asEpoch(t time.Time) float64 {
 	return float64(t.Unix()) + float64(t.Nanosecond())/1e9
 }
-
-type uint64Slice []uint64
-
-func (s uint64Slice) Len() int           { return len(s) }
-func (s uint64Slice) Less(i, j int) bool { return s[i] < s[j] }
-func (s uint64Slice) Swap(i, j int)      { s[i], s[j] = s[j], s[i] }

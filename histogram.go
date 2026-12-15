@@ -1,7 +1,7 @@
 package openmetrics
 
 import (
-	"fmt"
+	"errors"
 	"math"
 	"strconv"
 	"sync"
@@ -14,19 +14,6 @@ type HistogramFamily interface {
 
 	// With returns a Histogram for the given label values.
 	With(labelValues ...string) Histogram
-}
-
-type histogramFamily struct {
-	metricFamily
-}
-
-func (f *histogramFamily) With(labelValues ...string) Histogram {
-	met, err := f.with(labelValues...)
-	if err != nil {
-		f.onError(err)
-		return nullHistogram{}
-	}
-	return met.(Histogram)
 }
 
 // ----------------------------------------------------------------------------
@@ -61,15 +48,16 @@ type Histogram interface {
 	Count() int64
 	// NumBuckets returns the number of threshold buckets.
 	NumBuckets() int
-	// Exemplar returns the exemplar at bucket index.
+	// Exemplar returns the exemplar at bucket index. It is shared: do not
+	// modify it.
 	Exemplar(bucket int) *Exemplar
 }
 
 type histogram struct {
+	errorReporter
 	sum     float64
 	count   int64
 	created time.Time
-	onError ErrorHandler
 
 	bounds  []float64
 	buckets []histogramBucket
@@ -140,7 +128,7 @@ func (m *histogram) AppendPoints(dst []MetricPoint, _ *Desc) ([]MetricPoint, err
 }
 
 func (m *histogram) Observe(val float64) {
-	if err := histogramValidateValue(val); err != nil {
+	if err := checkValue(val, errHistogramValNegative, errHistogramValNaN, errHistogramValInf); err != nil {
 		m.handleError(err)
 		return
 	}
@@ -155,7 +143,7 @@ func (m *histogram) Observe(val float64) {
 }
 
 func (m *histogram) ObserveExemplar(ex *Exemplar) {
-	if err := histogramValidateValue(ex.Value); err != nil {
+	if err := checkValue(ex.Value, errHistogramValNegative, errHistogramValNaN, errHistogramValInf); err != nil {
 		m.handleError(err)
 		return
 	}
@@ -173,10 +161,7 @@ func (m *histogram) ObserveExemplar(ex *Exemplar) {
 	m.count++
 
 	bk := m.incrementBuckets(ex.Value)
-	if bk.exemplar == nil {
-		bk.exemplar = new(Exemplar)
-	}
-	bk.exemplar.copyFrom(ex)
+	bk.exemplar = ex.clone()
 }
 
 func (m *histogram) Reset(opts HistogramOptions) {
@@ -186,16 +171,13 @@ func (m *histogram) Reset(opts HistogramOptions) {
 	m.sum = 0
 	m.count = 0
 	m.created = opts.CreatedAt
-	m.onError = opts.OnError
-	for _, b := range m.buckets {
-		b.Reset()
+	m.setErrorHandler(opts.OnError)
+	for i := range m.buckets {
+		m.buckets[i].Reset()
 	}
 
 	if m.created.IsZero() {
 		m.created = time.Now()
-	}
-	if m.onError == nil {
-		m.onError = WarnOnError
 	}
 }
 
@@ -250,12 +232,6 @@ func (m *histogram) incrementBuckets(val float64) ( /* matching bucket */ bk *hi
 	return bk
 }
 
-func (m *histogram) handleError(err error) {
-	m.mu.RLock()
-	m.onError(err)
-	m.mu.RUnlock()
-}
-
 type nullHistogram struct{}
 
 func (nullHistogram) AppendPoints(dst []MetricPoint, _ *Desc) ([]MetricPoint, error) { return dst, nil }
@@ -270,12 +246,12 @@ func (nullHistogram) NumBuckets() int             { return 1 }
 func (nullHistogram) Exemplar(_ int) *Exemplar    { return nil }
 
 var (
-	errHistogramBoundsNaN    = fmt.Errorf("histogram bounds must not contain NaN")
-	errHistogramBoundsNonAsc = fmt.Errorf("histogram bounds must be in strictly ascending order")
+	errHistogramBoundsNaN    = errors.New("histogram bounds must not contain NaN")
+	errHistogramBoundsNonAsc = errors.New("histogram bounds must be in strictly ascending order")
 
-	errHistogramValNegative = fmt.Errorf("histograms cannot accept negative values")
-	errHistogramValNaN      = fmt.Errorf("histograms cannot accept NaN values")
-	errHistogramValInf      = fmt.Errorf("histograms cannot accept infinity values")
+	errHistogramValNegative = errors.New("histograms cannot accept negative values")
+	errHistogramValNaN      = errors.New("histograms cannot accept NaN values")
+	errHistogramValInf      = errors.New("histograms cannot accept infinity values")
 )
 
 func histogramValidateBounds(bounds []float64) error {
@@ -287,17 +263,6 @@ func histogramValidateBounds(bounds []float64) error {
 		if i != 0 && b <= bounds[i-1] {
 			return errHistogramBoundsNonAsc
 		}
-	}
-	return nil
-}
-
-func histogramValidateValue(val float64) error {
-	if val < 0 {
-		return errHistogramValNegative
-	} else if math.IsNaN(val) {
-		return errHistogramValNaN
-	} else if math.IsInf(val, 1) {
-		return errHistogramValInf
 	}
 	return nil
 }

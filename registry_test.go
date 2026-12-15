@@ -3,10 +3,13 @@ package openmetrics_test
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"math"
 	"math/rand"
 	"reflect"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -109,10 +112,10 @@ func TestRegistry_Histogram(t *testing.T) {
 	reg := NewConsistentRegistry(mockNow)
 	foo := reg.Histogram(Desc{Name: "foo", Labels: []string{"a"}}, []float64{0.01, .1, 1, 10, 100})
 	rnd := rand.New(rand.NewSource(1))
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		foo.With("b").Observe(math.Exp(rnd.NormFloat64()*3 - 3))
 	}
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		foo.With("").Observe(math.Exp(rnd.NormFloat64()*3 - 3))
 	}
 	foo.With("b").ObserveExemplar(&Exemplar{Value: 0.054})
@@ -222,9 +225,55 @@ func TestRegistry_Unknowns(t *testing.T) {
 	`)
 }
 
+func TestRegistry_largeValues(t *testing.T) {
+	reg := NewConsistentRegistry(mockNow)
+	reg.Gauge(Desc{Name: "foo"}).With().Set(1e300)
+	reg.Gauge(Desc{Name: "bar"}).With().Set(1e17)
+	reg.Gauge(Desc{Name: "baz"}).With().Set(0.1 + 0.2)
+	reg.Gauge(Desc{Name: "qux"}).With().Set(1e6)
+
+	checkOutput(t, reg, `
+		# TYPE foo gauge
+		foo 1e+300
+		# TYPE bar gauge
+		bar 1e+17
+		# TYPE baz gauge
+		baz 0.3
+		# TYPE qux gauge
+		qux 1000000
+		# EOF
+	`)
+}
+
+func TestRegistry_concurrent(t *testing.T) {
+	reg := NewConsistentRegistry(mockNow)
+	cnt := reg.Counter(Desc{Name: "foo"}).With()
+	hist := reg.Histogram(Desc{Name: "bar"}, []float64{1}).With()
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for i := range 1000 {
+			ex := &Exemplar{Value: 0.5, Labels: Labels("id", strconv.Itoa(i))}
+			cnt.AddExemplar(ex)
+			hist.ObserveExemplar(ex)
+		}
+	})
+	wg.Go(func() { // register and add series while scraping
+		for i := range 100 {
+			reg.Gauge(Desc{Name: "g" + strconv.Itoa(i)}).With().Set(1)
+		}
+	})
+	for range 100 {
+		if _, err := reg.WriteTo(io.Discard); err != nil {
+			t.Fatalf("expected no error, got %v", err)
+		}
+	}
+	wg.Wait()
+}
+
 func BenchmarkRegistry_WriteTo(b *testing.B) {
 	reg := NewRegistry()
-	for i := 0; i < 10_000; i++ {
+	for i := range 10_000 {
 		name := fmt.Sprintf("cnt_%04d", i+1)
 		cnt := reg.Counter(Desc{Name: name, Unit: "hits", Labels: []string{"a"}})
 		cnt.With("b").Add(float64(i / 10))
@@ -232,8 +281,7 @@ func BenchmarkRegistry_WriteTo(b *testing.B) {
 	}
 
 	buf := new(bytes.Buffer)
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		b.StopTimer()
 		buf.Reset()
 		b.StartTimer()

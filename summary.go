@@ -1,8 +1,7 @@
 package openmetrics
 
 import (
-	"fmt"
-	"math"
+	"errors"
 	"sync"
 	"time"
 )
@@ -13,19 +12,6 @@ type SummaryFamily interface {
 
 	// With returns a Summary for the given label values.
 	With(labelValues ...string) Summary
-}
-
-type summaryFamily struct {
-	metricFamily
-}
-
-func (f *summaryFamily) With(labelValues ...string) Summary {
-	met, err := f.with(labelValues...)
-	if err != nil {
-		f.onError(err)
-		return nullSummary{}
-	}
-	return met.(Summary)
 }
 
 // ----------------------------------------------------------------------------
@@ -55,10 +41,10 @@ type Summary interface {
 }
 
 type summary struct {
+	errorReporter
 	sum     float64
 	count   int64
 	created time.Time
-	onError ErrorHandler
 
 	mu sync.RWMutex
 }
@@ -94,7 +80,7 @@ func (m *summary) AppendPoints(dst []MetricPoint, _ *Desc) ([]MetricPoint, error
 }
 
 func (m *summary) Observe(val float64) {
-	if err := summaryValidateValue(val); err != nil {
+	if err := checkValue(val, errSummaryNegative, errSummaryNaN, errSummaryInf); err != nil {
 		m.handleError(err)
 		return
 	}
@@ -112,13 +98,10 @@ func (m *summary) Reset(opts SummaryOptions) {
 	m.sum = 0
 	m.count = 0
 	m.created = opts.CreatedAt
-	m.onError = opts.OnError
+	m.setErrorHandler(opts.OnError)
 
 	if m.created.IsZero() {
 		m.created = time.Now()
-	}
-	if m.onError == nil {
-		m.onError = WarnOnError
 	}
 }
 
@@ -143,12 +126,6 @@ func (m *summary) Count() int64 {
 	return v
 }
 
-func (m *summary) handleError(err error) {
-	m.mu.RLock()
-	m.onError(err)
-	m.mu.RUnlock()
-}
-
 type nullSummary struct{}
 
 func (nullSummary) AppendPoints(dst []MetricPoint, _ *Desc) ([]MetricPoint, error) { return dst, nil }
@@ -160,18 +137,7 @@ func (nullSummary) Sum() float64           { return 0.0 }
 func (nullSummary) Count() int64           { return 0 }
 
 var (
-	errSummaryNegative = fmt.Errorf("summaries cannot accept negative values")
-	errSummaryNaN      = fmt.Errorf("summaries cannot accept NaN values")
-	errSummaryInf      = fmt.Errorf("summaries cannot accept infinity values")
+	errSummaryNegative = errors.New("summaries cannot accept negative values")
+	errSummaryNaN      = errors.New("summaries cannot accept NaN values")
+	errSummaryInf      = errors.New("summaries cannot accept infinity values")
 )
-
-func summaryValidateValue(val float64) error {
-	if val < 0 {
-		return errSummaryNegative
-	} else if math.IsNaN(val) {
-		return errSummaryNaN
-	} else if math.IsInf(val, 1) {
-		return errSummaryInf
-	}
-	return nil
-}

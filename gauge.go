@@ -13,19 +13,6 @@ type GaugeFamily interface {
 	With(labelValues ...string) Gauge
 }
 
-type gaugeFamily struct {
-	metricFamily
-}
-
-func (f *gaugeFamily) With(labelValues ...string) Gauge {
-	met, err := f.with(labelValues...)
-	if err != nil {
-		f.onError(err)
-		return nullGauge{}
-	}
-	return met.(Gauge)
-}
-
 // ----------------------------------------------------------------------------
 
 const float64BitsNaN = 0x7FF9000000000001
@@ -47,44 +34,45 @@ type Gauge interface {
 	Reset(GaugeOptions)
 }
 
-type gauge uint64
+// gauge holds the float64 bits of its value. float64BitsNaN marks a gauge
+// that was never set: it is left out of the output.
+type gauge struct{ bits atomic.Uint64 }
 
 // NewGauge inits a new Gauge.
 func NewGauge(_ GaugeOptions) Gauge {
-	var v gauge = float64BitsNaN
-	return &v
+	m := new(gauge)
+	m.bits.Store(float64BitsNaN)
+	return m
 }
 
 func (m *gauge) AppendPoints(dst []MetricPoint, _ *Desc) ([]MetricPoint, error) {
-	if *m == float64BitsNaN {
+	bits := m.bits.Load()
+	if bits == float64BitsNaN {
 		return dst, nil
 	}
-
-	return append(dst,
-		MetricPoint{Value: m.Value()},
-	), nil
+	return append(dst, MetricPoint{Value: math.Float64frombits(bits)}), nil
 }
 
 func (m *gauge) Set(val float64) {
-	atomic.StoreUint64((*uint64)(m), math.Float64bits(val))
+	m.bits.Store(math.Float64bits(val))
 }
 
 func (m *gauge) Add(val float64) {
 	for {
-		cur := atomic.LoadUint64((*uint64)(m))
+		cur := m.bits.Load()
 		sum := math.Float64bits(normalizeFloat(math.Float64frombits(cur)) + val)
-		if atomic.CompareAndSwapUint64((*uint64)(m), cur, sum) {
+		if m.bits.CompareAndSwap(cur, sum) {
 			return
 		}
 	}
 }
 
 func (m *gauge) Reset(_ GaugeOptions) {
-	atomic.StoreUint64((*uint64)(m), float64BitsNaN)
+	m.bits.Store(float64BitsNaN)
 }
 
 func (m *gauge) Value() float64 {
-	return math.Float64frombits(atomic.LoadUint64((*uint64)(m)))
+	return math.Float64frombits(m.bits.Load())
 }
 
 type nullGauge struct{}

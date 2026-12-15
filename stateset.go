@@ -2,6 +2,7 @@ package openmetrics
 
 import (
 	"fmt"
+	"slices"
 	"sync"
 )
 
@@ -11,19 +12,6 @@ type StateSetFamily interface {
 
 	// With returns a StateSet for the given label values.
 	With(labelValues ...string) StateSet
-}
-
-type stateSetFamily struct {
-	metricFamily
-}
-
-func (f *stateSetFamily) With(labelValues ...string) StateSet {
-	met, err := f.with(labelValues...)
-	if err != nil {
-		f.onError(err)
-		return nullStateSet{}
-	}
-	return met.(StateSet)
 }
 
 // ----------------------------------------------------------------------------
@@ -54,20 +42,18 @@ type StateSet interface {
 }
 
 type stateSet struct {
-	names   []string
-	values  []bool
-	onError ErrorHandler
-	mu      sync.RWMutex
+	errorReporter
+	names  []string
+	values []bool
+	mu     sync.RWMutex
 }
 
 // NewStateSet inits a new StateSet.
 func NewStateSet(names []string, opts StateSetOptions) StateSet {
 	unique := make([]string, 0, len(names))
-	seen := make(map[string]struct{}, len(names))
 	for _, name := range names {
-		if _, ok := seen[name]; !ok {
+		if !slices.Contains(unique, name) {
 			unique = append(unique, name)
-			seen[name] = struct{}{}
 		}
 	}
 
@@ -118,14 +104,9 @@ func (m *stateSet) Reset(opts StateSetOptions) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	for i := range m.values {
-		m.values[i] = false
-	}
+	clear(m.values)
 
-	m.onError = opts.OnError
-	if m.onError == nil {
-		m.onError = WarnOnError
-	}
+	m.setErrorHandler(opts.OnError)
 }
 
 func (m *stateSet) IsEnabled(name string) bool {
@@ -148,18 +129,8 @@ func (m *stateSet) Len() int {
 }
 
 func (m *stateSet) search(name string) (int, bool) {
-	for i, sn := range m.names {
-		if sn == name {
-			return i, true
-		}
-	}
-	return -1, false
-}
-
-func (m *stateSet) handleError(err error) {
-	m.mu.RLock()
-	m.onError(err)
-	m.mu.RUnlock()
+	i := slices.Index(m.names, name)
+	return i, i >= 0
 }
 
 type nullStateSet struct{}

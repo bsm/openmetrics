@@ -130,7 +130,7 @@ func TestCounter_AppendPoints(t *testing.T) {
 func BenchmarkCounter(b *testing.B) {
 	met := NewCounter(CounterOptions{})
 	b.Run("Add", func(b *testing.B) {
-		for i := 0; i < b.N; i++ {
+		for b.Loop() {
 			met.Add(1)
 		}
 	})
@@ -144,14 +144,14 @@ func BenchmarkCounter(b *testing.B) {
 
 	exemplar := &Exemplar{Value: 1.0, Labels: LabelSet{{Name: "one", Value: "hi"}}}
 	b.Run("AddExemplar", func(b *testing.B) {
-		for i := 0; i < b.N; i++ {
+		for b.Loop() {
 			met.AddExemplar(exemplar)
 		}
 	})
 
 	pts := []MetricPoint{}
 	b.Run("AppendPoints", func(b *testing.B) {
-		for i := 0; i < b.N; i++ {
+		for b.Loop() {
 			var err error
 			if pts, err = met.AppendPoints(pts[:0], &mockDesc); err != nil {
 				b.Fatalf("expected no error, got %v", err)
@@ -169,8 +169,15 @@ func BenchmarkCounterFamily(b *testing.B) {
 	lvs := []string{"hi", "lo"}
 
 	b.Run("With", func(b *testing.B) {
-		for i := 0; i < b.N; i++ {
+		for b.Loop() {
 			cnt.With(lvs...)
 		}
+	})
+	b.Run("With parallel", func(b *testing.B) {
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				cnt.With(lvs...)
+			}
+		})
 	})
 }
